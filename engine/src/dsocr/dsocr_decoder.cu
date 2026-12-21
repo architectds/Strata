@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <thread>
 
 namespace strata::dsocr {
 
@@ -88,6 +89,11 @@ void DsocrEngine::release() {
     cf(d_moe_grp_meta_);
     cf(d_moe_grp_wts_);
     cf(d_moe_acc_f32_);
+    cf(d_moe_xq8_);
+    cf(d_moe_xsc_);
+    cf(d_moe_pre_act_f32_);
+    cf(d_moe_aq8_);
+    cf(d_moe_asc_);
     cf(d_argmax_tmp_val_);
     cf(d_argmax_tmp_idx_);
     cf(d_argmax_ids_);
@@ -168,7 +174,7 @@ bool DsocrEngine::init(const std::string& model_dir, const EngineOptions& opts, 
     cublasSetStream(cublas_, stream_);
     cublasSetMathMode(cublas_, CUBLAS_DEFAULT_MATH);
 
-    if (!weights_.load(model_dir, cfg_, err, opts_.verbose)) return false;
+    if (!weights_.load(model_dir, cfg_, err, opts_.verbose, opts_.moe_q8)) return false;
 
     // 1. Paged KV cache allocation
     // Each block holds block_size tokens across all layers (K and V):
@@ -229,7 +235,14 @@ bool DsocrEngine::init(const std::string& model_dir, const EngineOptions& opts, 
     if (!alloc(&d_attn_split_,     Msm * cfg_.num_attention_heads * 8 * (cfg_.head_dim + 2), "attn_split")) return false;
     if (!alloc(&d_moe_grp_meta_,   (size_t)cfg_.n_routed_experts * 33, "moe_grp_meta")) return false;
     if (!alloc(&d_moe_grp_wts_,    (size_t)cfg_.n_routed_experts * 16, "moe_grp_wts")) return false;
-    if (!alloc(&d_moe_acc_f32_,    Msm * H, "moe_acc_f32")) return false;
+    if (!alloc(&d_moe_acc_f32_,    Mpre * H, "moe_acc_f32")) return false;
+    if (opts_.moe_q8) {
+        if (!alloc(&d_moe_xq8_,         Mpre * H, "moe_xq8")) return false;
+        if (!alloc(&d_moe_xsc_,         Mpre * (H / 32), "moe_xsc")) return false;
+        if (!alloc(&d_moe_pre_act_f32_, Mpre * Kexp * MI, "moe_pre_act_f32")) return false;
+        if (!alloc(&d_moe_aq8_,         Mpre * Kexp * MI, "moe_aq8")) return false;
+        if (!alloc(&d_moe_asc_,         Mpre * Kexp * (MI / 32), "moe_asc")) return false;
+    }
     if (!alloc(&d_argmax_tmp_val_, Msm * 32, "argmax_tmp_val")) return false;
     if (!alloc(&d_argmax_tmp_idx_, Msm * 32, "argmax_tmp_idx")) return false;
     if (!alloc(&d_argmax_ids_,     Msm, "argmax_ids")) return false;
@@ -350,7 +363,21 @@ void DsocrEngine::forward_layers_prefill(int M, int slot, int start_pos) {
             kernels::moe_top6_softmax(d_router_logits_, d_topk_idx_, d_topk_wt_, M, E, Kexp,
                                       cfg_.norm_topk_prob, cfg_.routed_scaling_factor, stream_);
 
-            if (M <= max_small_M_) {
+            if (dl.moe_is_q8) {
+                if (M <= max_small_M_) {
+                    kernels::moe_routed_q8_bf16(d_norm_, dl.exp_gu_q8, dl.exp_gu_sc, dl.exp_down_q8, dl.exp_down_sc,
+                                                d_topk_idx_, d_topk_wt_,
+                                                d_moe_xq8_, d_moe_xsc_, d_moe_dec_act_, d_moe_aq8_, d_moe_asc_,
+                                                d_moe_grp_meta_, d_moe_grp_wts_, d_moe_acc_f32_, d_hidden_,
+                                                M, H, MI, E, Kexp, stream_);
+                } else {
+                    kernels::moe_routed_prefill_q8_bf16(d_norm_, dl.exp_gu_q8, dl.exp_gu_sc, dl.exp_down_q8, dl.exp_down_sc,
+                                                        d_topk_idx_, d_topk_wt_,
+                                                        d_moe_xq8_, d_moe_xsc_, d_moe_pre_act_f32_, d_moe_aq8_, d_moe_asc_,
+                                                        d_moe_acc_f32_, d_hidden_,
+                                                        M, H, MI, E, Kexp, stream_);
+                }
+            } else if (M <= max_small_M_) {
                 kernels::moe_routed_decode_bf16(d_norm_, dl.exp_gu_w, dl.exp_down_w,
                                                 d_topk_idx_, d_topk_wt_, d_moe_dec_act_,
                                                 d_moe_grp_meta_, d_moe_grp_wts_, d_moe_acc_f32_, d_hidden_,
@@ -410,10 +437,18 @@ void DsocrEngine::forward_step_small(int M, bool compute_logits) {
             kernels::bf16_linear_f32out(cublas_, d_norm_, dl.gate_w, d_router_logits_, M, E, H, stream_);
             kernels::moe_top6_softmax(d_router_logits_, d_topk_idx_, d_topk_wt_, M, E, Kexp,
                                       cfg_.norm_topk_prob, cfg_.routed_scaling_factor, stream_);
-            kernels::moe_routed_decode_bf16(d_norm_, dl.exp_gu_w, dl.exp_down_w,
-                                            d_topk_idx_, d_topk_wt_, d_moe_dec_act_,
+            if (dl.moe_is_q8) {
+                kernels::moe_routed_q8_bf16(d_norm_, dl.exp_gu_q8, dl.exp_gu_sc, dl.exp_down_q8, dl.exp_down_sc,
+                                            d_topk_idx_, d_topk_wt_,
+                                            d_moe_xq8_, d_moe_xsc_, d_moe_dec_act_, d_moe_aq8_, d_moe_asc_,
                                             d_moe_grp_meta_, d_moe_grp_wts_, d_moe_acc_f32_, d_hidden_,
                                             M, H, MI, E, Kexp, stream_);
+            } else {
+                kernels::moe_routed_decode_bf16(d_norm_, dl.exp_gu_w, dl.exp_down_w,
+                                                d_topk_idx_, d_topk_wt_, d_moe_dec_act_,
+                                                d_moe_grp_meta_, d_moe_grp_wts_, d_moe_acc_f32_, d_hidden_,
+                                                M, H, MI, E, Kexp, stream_);
+            }
         }
     }
 
@@ -649,6 +684,30 @@ bool DsocrEngine::generate_batch(std::vector<BatchItem>& items, std::string& err
     };
     std::vector<SlotState> states((size_t)B);
 
+    // 0. Parallel CPU image resize/pad across all B items so GPU doesn't wait on serial CPU work!
+    std::vector<std::vector<float>> batch_imgs((size_t)B);
+    {
+        std::vector<std::thread> workers;
+        workers.reserve((size_t)B);
+        for (int s = 0; s < B; ++s) {
+            if (items[(size_t)s].req.image == nullptr) continue;
+            workers.emplace_back([&, s]() {
+                auto& req = items[(size_t)s].req;
+                auto& res = items[(size_t)s].res;
+                const int img_size = (req.image_size > 0) ? req.image_size : opts_.image_size;
+                auto tp0 = std::chrono::steady_clock::now();
+                if (req.preprocess) {
+                    RgbImage cleaned = preprocess_v2(*req.image);
+                    pad_and_normalize_chw(cleaned, img_size, batch_imgs[(size_t)s]);
+                } else {
+                    pad_and_normalize_chw(*req.image, img_size, batch_imgs[(size_t)s]);
+                }
+                res.image_prep_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+            });
+        }
+        for (auto& t : workers) t.join();
+    }
+
     // 1. Prefill each request into its own paged KV slot
     for (int s = 0; s < B; ++s) {
         auto& req = items[(size_t)s].req;
@@ -658,18 +717,8 @@ bool DsocrEngine::generate_batch(std::vector<BatchItem>& items, std::string& err
         std::vector<int32_t> prompt_ids;
         std::vector<uint8_t> image_mask;
         if (req.image != nullptr) {
-            auto tp0 = std::chrono::steady_clock::now();
-            std::vector<float> img_chw;
-            if (req.preprocess) {
-                RgbImage cleaned = preprocess_v2(*req.image);
-                pad_and_normalize_chw(cleaned, img_size, img_chw);
-            } else {
-                pad_and_normalize_chw(*req.image, img_size, img_chw);
-            }
-            res.image_prep_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
-
             auto tv0 = std::chrono::steady_clock::now();
-            if (!run_deepencoder_gpu(vision_ws_, cublas_, cfg_, weights_, img_chw.data(), img_size, d_vis_embeds_, stream_, err)) {
+            if (!run_deepencoder_gpu(vision_ws_, cublas_, cfg_, weights_, batch_imgs[(size_t)s].data(), img_size, d_vis_embeds_, stream_, err)) {
                 for (int k = 0; k < B; ++k) free_slot_blocks(k);
                 return false;
             }
