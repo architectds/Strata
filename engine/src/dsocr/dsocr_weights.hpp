@@ -84,6 +84,36 @@ struct DecoderLayerWeights {
 struct DsocrWeights {
     void* d_arena = nullptr;
     size_t arena_bytes = 0;
+    std::vector<uint8_t> h_sleep_arena;  // Used only while in /sleep?level=1 state (offloaded from GPU VRAM to CPU RAM)
+    bool is_sleeping = false;
+
+    // Saved byte offsets so wake_from_host() can rebind every device pointer after cudaMalloc!
+    struct SavedOffsets {
+        size_t sam_patch_w, sam_patch_b, sam_pos_embed;
+        size_t sam_neck0_w, sam_neck1_w, sam_neck1_b, sam_neck2_w, sam_neck3_w, sam_neck3_b, sam_net2_w, sam_net3_w;
+        size_t clip_cls_embed, clip_pos_embed, clip_pre_ln_w, clip_pre_ln_b;
+        size_t proj_w, proj_b, image_newline, view_seperator;
+        size_t embed_tokens, final_norm_w, lm_head_w;
+        struct SamOff {
+            size_t norm1_w, norm1_b, qkv_w, qkv_b, proj_w, proj_b, rel_pos_h, rel_pos_w;
+            size_t norm2_w, norm2_b, mlp_lin1_w, mlp_lin1_b, mlp_lin2_w, mlp_lin2_b;
+            int rel_len;
+        };
+        struct ClipOff {
+            size_t ln1_w, ln1_b, qkv_w, qkv_b, out_w, out_b, ln2_w, ln2_b, fc1_w, fc1_b, fc2_w, fc2_b;
+        };
+        struct LayerOff {
+            bool is_moe = false;
+            bool moe_q8 = false;
+            size_t in_norm_w, qkv_w, o_proj_w, post_norm_w;
+            size_t dense_gu_w, dense_down_w;
+            size_t gate_w, shared_gu_w, shared_down_w, exp_gu_w, exp_down_w;
+            size_t exp_gu_q8, exp_gu_sc, exp_down_q8, exp_down_sc;
+        };
+        std::vector<SamOff> sam;
+        std::vector<ClipOff> clip;
+        std::vector<LayerOff> layers;
+    } saved_offs_{};
 
     // Vision: SAM ViT-B
     const __nv_bfloat16* sam_patch_w = nullptr;  // [768, 3, 16, 16]
@@ -130,8 +160,138 @@ struct DsocrWeights {
         if (d_arena) {
             cudaFree(d_arena);
             d_arena = nullptr;
-            arena_bytes = 0;
         }
+        h_sleep_arena.clear();
+        h_sleep_arena.shrink_to_fit();
+        arena_bytes = 0;
+        is_sleeping = false;
+    }
+
+    void rebind_pointers() {
+        uint8_t* d_base = static_cast<uint8_t*>(d_arena);
+        auto ptr = [&](size_t off) -> const __nv_bfloat16* {
+            return reinterpret_cast<const __nv_bfloat16*>(d_base + off);
+        };
+        const auto& o = saved_offs_;
+        sam_patch_w = ptr(o.sam_patch_w);
+        sam_patch_b = ptr(o.sam_patch_b);
+        sam_pos_embed = ptr(o.sam_pos_embed);
+        sam_blocks.resize(o.sam.size());
+        for (size_t i = 0; i < o.sam.size(); ++i) {
+            const auto& so = o.sam[i];
+            auto& sb = sam_blocks[i];
+            sb.norm1_w = ptr(so.norm1_w); sb.norm1_b = ptr(so.norm1_b);
+            sb.qkv_w = ptr(so.qkv_w);     sb.qkv_b = ptr(so.qkv_b);
+            sb.proj_w = ptr(so.proj_w);   sb.proj_b = ptr(so.proj_b);
+            sb.rel_pos_h = ptr(so.rel_pos_h); sb.rel_pos_w = ptr(so.rel_pos_w);
+            sb.norm2_w = ptr(so.norm2_w); sb.norm2_b = ptr(so.norm2_b);
+            sb.mlp_lin1_w = ptr(so.mlp_lin1_w); sb.mlp_lin1_b = ptr(so.mlp_lin1_b);
+            sb.mlp_lin2_w = ptr(so.mlp_lin2_w); sb.mlp_lin2_b = ptr(so.mlp_lin2_b);
+            sb.rel_pos_len = so.rel_len;
+        }
+        sam_neck0_w = ptr(o.sam_neck0_w); sam_neck1_w = ptr(o.sam_neck1_w); sam_neck1_b = ptr(o.sam_neck1_b);
+        sam_neck2_w = ptr(o.sam_neck2_w); sam_neck3_w = ptr(o.sam_neck3_w); sam_neck3_b = ptr(o.sam_neck3_b);
+        sam_net2_w = ptr(o.sam_net2_w);   sam_net3_w = ptr(o.sam_net3_w);
+
+        clip_cls_embed = ptr(o.clip_cls_embed);
+        clip_pos_embed = ptr(o.clip_pos_embed);
+        clip_pre_ln_w = ptr(o.clip_pre_ln_w);
+        clip_pre_ln_b = ptr(o.clip_pre_ln_b);
+        clip_layers.resize(o.clip.size());
+        for (size_t i = 0; i < o.clip.size(); ++i) {
+            const auto& co = o.clip[i];
+            auto& cl = clip_layers[i];
+            cl.ln1_w = ptr(co.ln1_w); cl.ln1_b = ptr(co.ln1_b);
+            cl.qkv_w = ptr(co.qkv_w); cl.qkv_b = ptr(co.qkv_b);
+            cl.out_w = ptr(co.out_w); cl.out_b = ptr(co.out_b);
+            cl.ln2_w = ptr(co.ln2_w); cl.ln2_b = ptr(co.ln2_b);
+            cl.fc1_w = ptr(co.fc1_w); cl.fc1_b = ptr(co.fc1_b);
+            cl.fc2_w = ptr(co.fc2_w); cl.fc2_b = ptr(co.fc2_b);
+        }
+
+        proj_w = ptr(o.proj_w); proj_b = ptr(o.proj_b);
+        image_newline = ptr(o.image_newline); view_seperator = ptr(o.view_seperator);
+
+        embed_tokens = ptr(o.embed_tokens);
+        final_norm_w = ptr(o.final_norm_w);
+        lm_head_w = ptr(o.lm_head_w);
+        layers.resize(o.layers.size());
+        for (size_t l = 0; l < o.layers.size(); ++l) {
+            const auto& lo = o.layers[l];
+            auto& dl = layers[l];
+            dl.is_moe = lo.is_moe;
+            dl.in_norm_w = ptr(lo.in_norm_w);
+            dl.qkv_w = ptr(lo.qkv_w);
+            dl.o_proj_w = ptr(lo.o_proj_w);
+            dl.post_norm_w = ptr(lo.post_norm_w);
+            if (!lo.is_moe) {
+                dl.dense_gu_w = ptr(lo.dense_gu_w);
+                dl.dense_down_w = ptr(lo.dense_down_w);
+            } else {
+                dl.gate_w = ptr(lo.gate_w);
+                dl.shared_gu_w = ptr(lo.shared_gu_w);
+                dl.shared_down_w = ptr(lo.shared_down_w);
+                dl.moe_is_q8 = lo.moe_q8;
+                if (!lo.moe_q8) {
+                    dl.exp_gu_w = ptr(lo.exp_gu_w);
+                    dl.exp_down_w = ptr(lo.exp_down_w);
+                } else {
+                    dl.exp_gu_q8 = reinterpret_cast<const int8_t*>(d_base + lo.exp_gu_q8);
+                    dl.exp_gu_sc = reinterpret_cast<const __half*>(d_base + lo.exp_gu_sc);
+                    dl.exp_down_q8 = reinterpret_cast<const int8_t*>(d_base + lo.exp_down_q8);
+                    dl.exp_down_sc = reinterpret_cast<const __half*>(d_base + lo.exp_down_sc);
+                }
+            }
+        }
+    }
+
+    // Offload GPU weight arena to regular CPU RAM & free GPU arena (for Modal CPU/GPU snapshot /sleep?level=1)
+    bool sleep_to_host(std::string& err) {
+        if (is_sleeping) return true;
+        if (!d_arena || arena_bytes == 0) { err = "weights not loaded"; return false; }
+        auto t0 = std::chrono::steady_clock::now();
+        h_sleep_arena.resize(arena_bytes);
+        cudaError_t ce = cudaMemcpy(h_sleep_arena.data(), d_arena, arena_bytes, cudaMemcpyDeviceToHost);
+        if (ce != cudaSuccess) {
+            h_sleep_arena.clear();
+            err = std::string("sleep D2H failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        cudaFree(d_arena);
+        d_arena = nullptr;
+        is_sleeping = true;
+        double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[strata-dsocr] Weights slept to CPU RAM (%.2f GiB) in %.2f s (%.2f GiB/s)\n",
+                     (double)arena_bytes / (1024.0 * 1024.0 * 1024.0), sec,
+                     ((double)arena_bytes / (1024.0 * 1024.0 * 1024.0)) / std::max(sec, 1e-6));
+        return true;
+    }
+
+    // Stream weights back from CPU RAM -> GPU VRAM via PCIe DMA (~0.35s on L4!) and rebind all device pointers
+    bool wake_from_host(std::string& err) {
+        if (!is_sleeping) return true;
+        auto t0 = std::chrono::steady_clock::now();
+        cudaError_t ce = cudaMalloc(&d_arena, arena_bytes);
+        if (ce != cudaSuccess) {
+            err = std::string("wake cudaMalloc failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        ce = cudaMemcpy(d_arena, h_sleep_arena.data(), arena_bytes, cudaMemcpyHostToDevice);
+        if (ce != cudaSuccess) {
+            cudaFree(d_arena);
+            d_arena = nullptr;
+            err = std::string("wake H2D failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        h_sleep_arena.clear();
+        h_sleep_arena.shrink_to_fit();
+        is_sleeping = false;
+        rebind_pointers();
+        double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[strata-dsocr] Weights woke to GPU VRAM (%.2f GiB) in %.2f s (%.2f GiB/s)\n",
+                     (double)arena_bytes / (1024.0 * 1024.0 * 1024.0), sec,
+                     ((double)arena_bytes / (1024.0 * 1024.0 * 1024.0)) / std::max(sec, 1e-6));
+        return true;
     }
 
     bool load(const std::string& model_dir, const DsocrConfig& cfg, std::string& err, bool verbose = true, bool moe_q8 = false) {
@@ -176,21 +336,12 @@ struct DsocrWeights {
             jobs.push_back({name, q_off, (size_t)rows * cols, true, sc_off, rows, cols});
         };
 
-        // Record offsets, then bind pointers after single cudaMalloc
-        struct Offs {
-            size_t sam_patch_w, sam_patch_b, sam_pos_embed;
-            size_t sam_neck0_w, sam_neck1_w, sam_neck1_b, sam_neck2_w, sam_neck3_w, sam_neck3_b, sam_net2_w, sam_net3_w;
-            size_t clip_cls_embed, clip_pos_embed, clip_pre_ln_w, clip_pre_ln_b;
-            size_t proj_w, proj_b, image_newline, view_seperator;
-            size_t embed_tokens, final_norm_w, lm_head_w;
-        } o{};
-
-        struct SamOff {
-            size_t norm1_w, norm1_b, qkv_w, qkv_b, proj_w, proj_b, rel_pos_h, rel_pos_w;
-            size_t norm2_w, norm2_b, mlp_lin1_w, mlp_lin1_b, mlp_lin2_w, mlp_lin2_b;
-            int rel_len;
-        };
-        std::vector<SamOff> sam_offs((size_t)cfg.sam_depth);
+        // Record offsets into saved_offs_, then bind pointers after single cudaMalloc
+        saved_offs_ = SavedOffsets{};
+        auto& o = saved_offs_;
+        o.sam.resize((size_t)cfg.sam_depth);
+        o.clip.resize((size_t)cfg.clip_depth);
+        o.layers.resize((size_t)cfg.num_hidden_layers);
 
         o.sam_patch_w = queue_one("model.sam_model.patch_embed.proj.weight", (size_t)768 * 3 * 16 * 16);
         o.sam_patch_b = queue_one("model.sam_model.patch_embed.proj.bias", 768);
@@ -198,7 +349,7 @@ struct DsocrWeights {
         for (int i = 0; i < cfg.sam_depth; ++i) {
             std::string p = "model.sam_model.blocks." + std::to_string(i) + ".";
             int rlen = cfg.is_sam_global(i) ? (2 * cfg.sam_base_grid - 1) : (2 * cfg.sam_window_size - 1);
-            auto& so = sam_offs[(size_t)i];
+            auto& so = o.sam[(size_t)i];
             so.rel_len = rlen;
             so.norm1_w = queue_one(p + "norm1.weight", 768);
             so.norm1_b = queue_one(p + "norm1.bias", 768);
@@ -224,17 +375,13 @@ struct DsocrWeights {
         o.sam_net2_w = queue_one("model.sam_model.net_2.weight", (size_t)512 * 256 * 9);
         o.sam_net3_w = queue_one("model.sam_model.net_3.weight", (size_t)1024 * 512 * 9);
 
-        struct ClipOff {
-            size_t ln1_w, ln1_b, qkv_w, qkv_b, out_w, out_b, ln2_w, ln2_b, fc1_w, fc1_b, fc2_w, fc2_b;
-        };
-        std::vector<ClipOff> clip_offs((size_t)cfg.clip_depth);
         o.clip_cls_embed = queue_one("model.vision_model.embeddings.class_embedding", 1024);
         o.clip_pos_embed = queue_one("model.vision_model.embeddings.position_embedding.weight", (size_t)257 * 1024);
         o.clip_pre_ln_w = queue_one("model.vision_model.pre_layrnorm.weight", 1024);
         o.clip_pre_ln_b = queue_one("model.vision_model.pre_layrnorm.bias", 1024);
         for (int i = 0; i < cfg.clip_depth; ++i) {
             std::string p = "model.vision_model.transformer.layers." + std::to_string(i) + ".";
-            auto& co = clip_offs[(size_t)i];
+            auto& co = o.clip[(size_t)i];
             co.ln1_w = queue_one(p + "layer_norm1.weight", 1024);
             co.ln1_b = queue_one(p + "layer_norm1.bias", 1024);
             co.qkv_w = queue_one(p + "self_attn.qkv_proj.weight", (size_t)3072 * 1024);
@@ -259,18 +406,11 @@ struct DsocrWeights {
         const size_t V = (size_t)cfg.vocab_size;
         o.embed_tokens = queue_one("model.embed_tokens.weight", V * H);
 
-        struct LayerOff {
-            bool is_moe = false;
-            size_t in_norm_w, qkv_w, o_proj_w, post_norm_w;
-            size_t dense_gu_w, dense_down_w;
-            size_t gate_w, shared_gu_w, shared_down_w, exp_gu_w, exp_down_w;
-            size_t exp_gu_q8, exp_gu_sc, exp_down_q8, exp_down_sc;
-        };
-        std::vector<LayerOff> layer_offs((size_t)cfg.num_hidden_layers);
         for (int l = 0; l < cfg.num_hidden_layers; ++l) {
             std::string p = "model.layers." + std::to_string(l) + ".";
-            auto& lo = layer_offs[(size_t)l];
+            auto& lo = o.layers[(size_t)l];
             lo.is_moe = (l >= cfg.first_k_dense_replace);
+            lo.moe_q8 = moe_q8;
             lo.in_norm_w = queue_one(p + "input_layernorm.weight", H);
 
             // Pack Q, K, V contiguously -> [3*H, H]
@@ -428,85 +568,13 @@ struct DsocrWeights {
         h_sam_rel_w.resize((size_t)cfg.sam_depth);
         for (int i = 0; i < cfg.sam_depth; ++i) {
             std::string p = "model.sam_model.blocks." + std::to_string(i) + ".attn.";
-            size_t rlen = (size_t)sam_offs[(size_t)i].rel_len;
+            size_t rlen = (size_t)o.sam[(size_t)i].rel_len;
             if (!st.read_as_f32(p + "rel_pos_h", h_sam_rel_h[(size_t)i], rlen * 64, err)) return false;
             if (!st.read_as_f32(p + "rel_pos_w", h_sam_rel_w[(size_t)i], rlen * 64, err)) return false;
         }
 
         // Bind typed device pointers
-        auto ptr = [&](size_t off) -> const __nv_bfloat16* {
-            return reinterpret_cast<const __nv_bfloat16*>(d_base + off);
-        };
-        sam_patch_w = ptr(o.sam_patch_w);
-        sam_patch_b = ptr(o.sam_patch_b);
-        sam_pos_embed = ptr(o.sam_pos_embed);
-        sam_blocks.resize((size_t)cfg.sam_depth);
-        for (int i = 0; i < cfg.sam_depth; ++i) {
-            const auto& so = sam_offs[(size_t)i];
-            auto& sb = sam_blocks[(size_t)i];
-            sb.norm1_w = ptr(so.norm1_w); sb.norm1_b = ptr(so.norm1_b);
-            sb.qkv_w = ptr(so.qkv_w);     sb.qkv_b = ptr(so.qkv_b);
-            sb.proj_w = ptr(so.proj_w);   sb.proj_b = ptr(so.proj_b);
-            sb.rel_pos_h = ptr(so.rel_pos_h); sb.rel_pos_w = ptr(so.rel_pos_w);
-            sb.norm2_w = ptr(so.norm2_w); sb.norm2_b = ptr(so.norm2_b);
-            sb.mlp_lin1_w = ptr(so.mlp_lin1_w); sb.mlp_lin1_b = ptr(so.mlp_lin1_b);
-            sb.mlp_lin2_w = ptr(so.mlp_lin2_w); sb.mlp_lin2_b = ptr(so.mlp_lin2_b);
-            sb.rel_pos_len = so.rel_len;
-        }
-        sam_neck0_w = ptr(o.sam_neck0_w); sam_neck1_w = ptr(o.sam_neck1_w); sam_neck1_b = ptr(o.sam_neck1_b);
-        sam_neck2_w = ptr(o.sam_neck2_w); sam_neck3_w = ptr(o.sam_neck3_w); sam_neck3_b = ptr(o.sam_neck3_b);
-        sam_net2_w = ptr(o.sam_net2_w);   sam_net3_w = ptr(o.sam_net3_w);
-
-        clip_cls_embed = ptr(o.clip_cls_embed);
-        clip_pos_embed = ptr(o.clip_pos_embed);
-        clip_pre_ln_w = ptr(o.clip_pre_ln_w);
-        clip_pre_ln_b = ptr(o.clip_pre_ln_b);
-        clip_layers.resize((size_t)cfg.clip_depth);
-        for (int i = 0; i < cfg.clip_depth; ++i) {
-            const auto& co = clip_offs[(size_t)i];
-            auto& cl = clip_layers[(size_t)i];
-            cl.ln1_w = ptr(co.ln1_w); cl.ln1_b = ptr(co.ln1_b);
-            cl.qkv_w = ptr(co.qkv_w); cl.qkv_b = ptr(co.qkv_b);
-            cl.out_w = ptr(co.out_w); cl.out_b = ptr(co.out_b);
-            cl.ln2_w = ptr(co.ln2_w); cl.ln2_b = ptr(co.ln2_b);
-            cl.fc1_w = ptr(co.fc1_w); cl.fc1_b = ptr(co.fc1_b);
-            cl.fc2_w = ptr(co.fc2_w); cl.fc2_b = ptr(co.fc2_b);
-        }
-
-        proj_w = ptr(o.proj_w); proj_b = ptr(o.proj_b);
-        image_newline = ptr(o.image_newline); view_seperator = ptr(o.view_seperator);
-
-        embed_tokens = ptr(o.embed_tokens);
-        final_norm_w = ptr(o.final_norm_w);
-        lm_head_w = ptr(o.lm_head_w);
-        layers.resize((size_t)cfg.num_hidden_layers);
-        for (int l = 0; l < cfg.num_hidden_layers; ++l) {
-            const auto& lo = layer_offs[(size_t)l];
-            auto& dl = layers[(size_t)l];
-            dl.is_moe = lo.is_moe;
-            dl.in_norm_w = ptr(lo.in_norm_w);
-            dl.qkv_w = ptr(lo.qkv_w);
-            dl.o_proj_w = ptr(lo.o_proj_w);
-            dl.post_norm_w = ptr(lo.post_norm_w);
-            if (!lo.is_moe) {
-                dl.dense_gu_w = ptr(lo.dense_gu_w);
-                dl.dense_down_w = ptr(lo.dense_down_w);
-            } else {
-                dl.gate_w = ptr(lo.gate_w);
-                dl.shared_gu_w = ptr(lo.shared_gu_w);
-                dl.shared_down_w = ptr(lo.shared_down_w);
-                dl.moe_is_q8 = moe_q8;
-                if (!moe_q8) {
-                    dl.exp_gu_w = ptr(lo.exp_gu_w);
-                    dl.exp_down_w = ptr(lo.exp_down_w);
-                } else {
-                    dl.exp_gu_q8 = reinterpret_cast<const int8_t*>(d_base + lo.exp_gu_q8);
-                    dl.exp_gu_sc = reinterpret_cast<const __half*>(d_base + lo.exp_gu_sc);
-                    dl.exp_down_q8 = reinterpret_cast<const int8_t*>(d_base + lo.exp_down_q8);
-                    dl.exp_down_sc = reinterpret_cast<const __half*>(d_base + lo.exp_down_sc);
-                }
-            }
-        }
+        rebind_pointers();
 
         if (verbose) {
             double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

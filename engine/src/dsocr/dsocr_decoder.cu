@@ -52,7 +52,7 @@ void DsocrEngine::free_graphs() {
     graphs_.clear();
 }
 
-void DsocrEngine::release() {
+void DsocrEngine::free_runtime_buffers() {
     free_graphs();
     if (vision_ws_) {
         destroy_vision_workspace(vision_ws_);
@@ -89,6 +89,7 @@ void DsocrEngine::release() {
     cf(d_moe_grp_meta_);
     cf(d_moe_grp_wts_);
     cf(d_moe_acc_f32_);
+    cf(d_moe_slot_out_);
     cf(d_moe_xq8_);
     cf(d_moe_xsc_);
     cf(d_moe_aq8_);
@@ -101,6 +102,10 @@ void DsocrEngine::release() {
         cudaFreeHost(h_argmax_pinned_);
         h_argmax_pinned_ = nullptr;
     }
+}
+
+void DsocrEngine::release() {
+    free_runtime_buffers();
     if (cublas_) {
         cublasDestroy(cublas_);
         cublas_ = nullptr;
@@ -110,6 +115,7 @@ void DsocrEngine::release() {
         stream_ = nullptr;
     }
     weights_.release();
+    sleeping_ = false;
 }
 
 void DsocrEngine::seed_default_svg_prior() {
@@ -154,31 +160,8 @@ void DsocrEngine::seed_default_svg_prior() {
     svg_prior_.train_from_sequences(seqs);
 }
 
-bool DsocrEngine::init(const std::string& model_dir, const EngineOptions& opts, std::string& err) {
-    release();
-    opts_ = opts;
-    opts_.max_batch = std::clamp(opts_.max_batch, 1, 32);
-    max_small_M_ = std::max(opts_.max_batch, opts_.spec_k + 1);
-    max_prefill_M_ = 2048;
-
-    auto t0 = std::chrono::steady_clock::now();
-    if (!cfg_.load_from_dir(model_dir, err)) return false;
-    if (!tok_.load(model_dir, err)) return false;
-    seed_default_svg_prior();
-
-    if (!cu_ok(cudaStreamCreate(&stream_), "cudaStreamCreate", err)) return false;
-    if (cublasCreate(&cublas_) != CUBLAS_STATUS_SUCCESS) {
-        err = "cublasCreate failed";
-        return false;
-    }
-    cublasSetStream(cublas_, stream_);
-    cublasSetMathMode(cublas_, CUBLAS_DEFAULT_MATH);
-
-    if (!weights_.load(model_dir, cfg_, err, opts_.verbose, opts_.moe_q8)) return false;
-
+bool DsocrEngine::alloc_runtime_buffers(std::string& err) {
     // 1. Paged KV cache allocation
-    // Each block holds block_size tokens across all layers (K and V):
-    // bytes_per_block = block_size * num_layers * 2 * num_kv_heads * head_dim * 2 (BF16)
     const size_t bytes_per_tok = (size_t)cfg_.num_hidden_layers * 2ull *
                                  (size_t)cfg_.num_key_value_heads * (size_t)cfg_.head_dim * 2ull;
     const size_t bytes_per_block = bytes_per_tok * (size_t)opts_.block_size;
@@ -236,6 +219,7 @@ bool DsocrEngine::init(const std::string& model_dir, const EngineOptions& opts, 
     if (!alloc(&d_moe_grp_meta_,   (size_t)cfg_.n_routed_experts * 33, "moe_grp_meta")) return false;
     if (!alloc(&d_moe_grp_wts_,    (size_t)cfg_.n_routed_experts * 16, "moe_grp_wts")) return false;
     if (!alloc(&d_moe_acc_f32_,    Mpre * H, "moe_acc_f32")) return false;
+    if (!alloc(&d_moe_slot_out_,   Msm * Kexp * H, "moe_slot_out")) return false;
     if (opts_.moe_q8) {
         if (!alloc(&d_moe_xq8_,       Msm * H, "moe_xq8")) return false;
         if (!alloc(&d_moe_xsc_,       Msm * (H / 32), "moe_xsc")) return false;
@@ -250,6 +234,32 @@ bool DsocrEngine::init(const std::string& model_dir, const EngineOptions& opts, 
 
     vision_ws_ = create_vision_workspace();
     cudaStreamSynchronize(stream_);
+    return true;
+}
+
+bool DsocrEngine::init(const std::string& model_dir, const EngineOptions& opts, std::string& err) {
+    release();
+    opts_ = opts;
+    opts_.max_batch = std::clamp(opts_.max_batch, 1, 32);
+    max_small_M_ = std::max(opts_.max_batch, opts_.spec_k + 1);
+    max_prefill_M_ = 2048;
+
+    auto t0 = std::chrono::steady_clock::now();
+    if (!cfg_.load_from_dir(model_dir, err)) return false;
+    if (!tok_.load(model_dir, err)) return false;
+    seed_default_svg_prior();
+
+    if (!cu_ok(cudaStreamCreate(&stream_), "cudaStreamCreate", err)) return false;
+    if (cublasCreate(&cublas_) != CUBLAS_STATUS_SUCCESS) {
+        err = "cublasCreate failed";
+        return false;
+    }
+    cublasSetStream(cublas_, stream_);
+    cublasSetMathMode(cublas_, CUBLAS_DEFAULT_MATH);
+
+    if (!weights_.load(model_dir, cfg_, err, opts_.verbose, opts_.moe_q8)) return false;
+    if (!alloc_runtime_buffers(err)) return false;
+    sleeping_ = false;
 
     if (opts_.verbose) {
         size_t free_b = 0, tot_b = 0;
@@ -383,7 +393,7 @@ void DsocrEngine::forward_layers_prefill(int M, int slot, int start_pos) {
             } else if (M <= max_small_M_) {
                 kernels::moe_routed_decode_bf16(d_norm_, dl.exp_gu_w, dl.exp_down_w,
                                                 d_topk_idx_, d_topk_wt_, d_moe_dec_act_,
-                                                d_moe_grp_meta_, d_moe_grp_wts_, d_moe_acc_f32_, d_hidden_,
+                                                d_moe_grp_meta_, d_moe_grp_wts_, d_moe_slot_out_, d_hidden_,
                                                 M, H, MI, E, Kexp, stream_);
             } else {
                 cudaMemcpyAsync(h_topk_idx.data(), d_topk_idx_, (size_t)M * Kexp * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
@@ -449,7 +459,7 @@ void DsocrEngine::forward_step_small(int M, bool compute_logits) {
             } else {
                 kernels::moe_routed_decode_bf16(d_norm_, dl.exp_gu_w, dl.exp_down_w,
                                                 d_topk_idx_, d_topk_wt_, d_moe_dec_act_,
-                                                d_moe_grp_meta_, d_moe_grp_wts_, d_moe_acc_f32_, d_hidden_,
+                                                d_moe_grp_meta_, d_moe_grp_wts_, d_moe_slot_out_, d_hidden_,
                                                 M, H, MI, E, Kexp, stream_);
             }
         }
@@ -845,6 +855,305 @@ bool DsocrEngine::generate_batch(std::vector<BatchItem>& items, std::string& err
         res.text = tok_.decode(res.token_ids, true);
     }
     return true;
+}
+
+bool DsocrEngine::warmup(std::string& err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (sleeping_) { err = "cannot warmup while sleeping"; return false; }
+    auto t0 = std::chrono::steady_clock::now();
+    // 1. Warm DeepEncoder + cuBLAS JIT for default image_size
+    std::vector<float> blank((size_t)3 * opts_.image_size * opts_.image_size, 1.0f);
+    if (!run_deepencoder_gpu(vision_ws_, cublas_, cfg_, weights_, blank.data(), opts_.image_size, d_vis_embeds_, stream_, err)) {
+        return false;
+    }
+    // 2. Warm prefill + capture CUDA Graphs M=1..min(8, max_small_M_)
+    const int slot = 0;
+    free_slot_blocks(slot);
+    if (!ensure_slot_capacity(slot, 64)) { err = "warmup kv"; return false; }
+    std::vector<int32_t> dummy_ids(32, tok_.bos_id());
+    cudaMemcpyAsync(d_token_ids_, dummy_ids.data(), 32 * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    kernels::embed_lookup_bf16(d_token_ids_, weights_.embed_tokens, d_hidden_, 32, cfg_.hidden_size, stream_);
+    forward_layers_prefill(32, slot, 0);
+
+    int max_g = std::min(8, max_small_M_);
+    std::vector<int32_t> h_t((size_t)max_g, tok_.bos_id()), h_s((size_t)max_g, slot), h_p((size_t)max_g);
+    for (int i = 0; i < max_g; ++i) h_p[(size_t)i] = 32 + i;
+    cudaMemcpyAsync(d_token_ids_, h_t.data(), (size_t)max_g * 4, cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(d_slot_ids_, h_s.data(), (size_t)max_g * 4, cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(d_pos_ids_, h_p.data(), (size_t)max_g * 4, cudaMemcpyHostToDevice, stream_);
+    for (int m = 1; m <= max_g; ++m) {
+        launch_small_graph_or_eager(m);
+    }
+    cudaStreamSynchronize(stream_);
+    free_slot_blocks(slot);
+
+    if (opts_.verbose) {
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        size_t free_b = 0, tot_b = 0;
+        cudaMemGetInfo(&free_b, &tot_b);
+        std::fprintf(stderr, "[strata-dsocr] Warmup done in %.0f ms (graphs M=1..%d) | VRAM used: %.2f / %.2f GiB\n",
+                     ms, max_g,
+                     (double)(tot_b - free_b) / (1024.0 * 1024.0 * 1024.0),
+                     (double)tot_b / (1024.0 * 1024.0 * 1024.0));
+    }
+    return true;
+}
+
+bool DsocrEngine::sleep_level1(std::string& err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (sleeping_) return true;
+    cudaStreamSynchronize(stream_);
+    free_runtime_buffers();
+    if (!weights_.sleep_to_host(err)) return false;
+    sleeping_ = true;
+    size_t free_b = 0, tot_b = 0;
+    cudaMemGetInfo(&free_b, &tot_b);
+    if (opts_.verbose) {
+        std::fprintf(stderr, "[strata-dsocr] /sleep?level=1 complete | VRAM used: %.2f / %.2f GiB\n",
+                     (double)(tot_b - free_b) / (1024.0 * 1024.0 * 1024.0),
+                     (double)tot_b / (1024.0 * 1024.0 * 1024.0));
+    }
+    return true;
+}
+
+bool DsocrEngine::wake_up(std::string& err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!sleeping_) return true;
+    auto t0 = std::chrono::steady_clock::now();
+    if (!weights_.wake_from_host(err)) return false;
+    if (!alloc_runtime_buffers(err)) return false;
+    sleeping_ = false;
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (opts_.verbose) {
+        size_t free_b = 0, tot_b = 0;
+        cudaMemGetInfo(&free_b, &tot_b);
+        std::fprintf(stderr, "[strata-dsocr] /wake_up complete in %.0f ms | VRAM used: %.2f / %.2f GiB\n",
+                     ms,
+                     (double)(tot_b - free_b) / (1024.0 * 1024.0 * 1024.0),
+                     (double)tot_b / (1024.0 * 1024.0 * 1024.0));
+    }
+    return true;
+}
+
+bool DsocrEngine::cb_prefill_slot(int slot_id, const GenerateRequest& req, const std::vector<float>* precomputed_chw,
+                                  GenerateResult& res, ActiveSlot& st, std::string& err) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (sleeping_) { err = "engine is sleeping"; return false; }
+    res = GenerateResult{};
+    st.slot_id = slot_id;
+    st.active = false;
+    st.drafter.reset();
+    st.drafter.attach_prior(&svg_prior_);
+    free_slot_blocks(slot_id);
+
+    const int img_size = (req.image_size > 0) ? req.image_size : opts_.image_size;
+    std::vector<int32_t> prompt_ids;
+    std::vector<uint8_t> image_mask;
+    if (req.image != nullptr || precomputed_chw != nullptr) {
+        std::vector<float> local_chw;
+        const float* chw_ptr = nullptr;
+        if (precomputed_chw != nullptr) {
+            chw_ptr = precomputed_chw->data();
+        } else {
+            auto tp0 = std::chrono::steady_clock::now();
+            if (req.preprocess) {
+                RgbImage cleaned = preprocess_v2(*req.image);
+                pad_and_normalize_chw(cleaned, img_size, local_chw);
+            } else {
+                pad_and_normalize_chw(*req.image, img_size, local_chw);
+            }
+            res.image_prep_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+            chw_ptr = local_chw.data();
+        }
+
+        auto tv0 = std::chrono::steady_clock::now();
+        if (!run_deepencoder_gpu(vision_ws_, cublas_, cfg_, weights_, chw_ptr, img_size, d_vis_embeds_, stream_, err)) {
+            return false;
+        }
+        cudaStreamSynchronize(stream_);
+        res.vision_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+        tok_.build_vision_prompt(req.prompt, cfg_.vision_tokens_for(img_size), prompt_ids, image_mask);
+    } else {
+        tok_.build_vision_prompt(req.prompt, 0, prompt_ids, image_mask);
+    }
+
+    const int plen = (int)prompt_ids.size();
+    if (plen > max_prefill_M_) { err = "prompt exceeds max_prefill_M"; return false; }
+    if (!ensure_slot_capacity(slot_id, plen + 1)) { err = "KV pool exhausted"; free_slot_blocks(slot_id); return false; }
+    res.prompt_tokens = plen;
+
+    auto tpre0 = std::chrono::steady_clock::now();
+    cudaMemcpyAsync(d_token_ids_, prompt_ids.data(), (size_t)plen * 4, cudaMemcpyHostToDevice, stream_);
+    kernels::embed_lookup_bf16(d_token_ids_, weights_.embed_tokens, d_hidden_, plen, cfg_.hidden_size, stream_);
+    if (req.image != nullptr || precomputed_chw != nullptr) {
+        cudaMemcpyAsync(d_image_mask_, image_mask.data(), (size_t)plen, cudaMemcpyHostToDevice, stream_);
+        kernels::scatter_vision_embeds_bf16(d_vis_embeds_, d_image_mask_, d_hidden_, plen, cfg_.hidden_size, stream_);
+    }
+    forward_layers_prefill(plen, slot_id, 0);
+
+    const __nv_bfloat16* d_last_h = d_hidden_ + (size_t)(plen - 1) * cfg_.hidden_size;
+    kernels::rmsnorm_bf16(d_last_h, weights_.final_norm_w, d_norm_, 1, cfg_.hidden_size, cfg_.rms_norm_eps, stream_);
+    kernels::bf16_linear_f32out(cublas_, d_norm_, weights_.lm_head_w, d_logits_, 1, cfg_.vocab_size, cfg_.hidden_size, stream_);
+    kernels::argmax_f32(d_logits_, d_argmax_tmp_val_, d_argmax_tmp_idx_, d_argmax_ids_, 1, cfg_.vocab_size, stream_);
+    cudaMemcpyAsync(h_argmax_pinned_, d_argmax_ids_, 4, cudaMemcpyDeviceToHost, stream_);
+    cudaStreamSynchronize(stream_);
+    res.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tpre0).count();
+
+    int32_t tok0 = h_argmax_pinned_[0];
+    if (tok0 == tok_.eos_id()) {
+        res.hit_eos = true;
+        free_slot_blocks(slot_id);
+        return true;
+    }
+    res.token_ids.push_back(tok0);
+    if (req.on_token) {
+        std::string piece = tok_.decode_token(tok0, true);
+        if (!piece.empty()) req.on_token(piece);
+    }
+    st.drafter.append(tok0);
+    st.cur_pos = plen;
+    st.next_tok = tok0;
+    st.active = ((int)res.token_ids.size() < req.max_new_tokens && plen < opts_.max_seq_len - 1);
+    if (!st.active) free_slot_blocks(slot_id);
+    return true;
+}
+
+bool DsocrEngine::cb_step_single_spec(ActiveSlot& st, const GenerateRequest& req, GenerateResult& res) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!st.active) return false;
+    const int spec_k = (req.spec_k >= 0) ? req.spec_k : opts_.spec_k;
+    int rem_budget = std::min(req.max_new_tokens - (int)res.token_ids.size(),
+                              opts_.max_seq_len - 1 - st.cur_pos);
+    int max_draft = std::min({spec_k, rem_budget - 1, max_small_M_ - 1, 7});
+    int32_t draft_toks[16];
+    int n_draft = (max_draft > 0) ? st.drafter.propose(max_draft, draft_toks) : 0;
+    int M = 1 + n_draft;
+    if (!ensure_slot_capacity(st.slot_id, st.cur_pos + M)) {
+        st.active = false;
+        free_slot_blocks(st.slot_id);
+        return false;
+    }
+
+    int32_t h_t[16], h_s[16], h_p[16];
+    h_t[0] = st.next_tok; h_s[0] = st.slot_id; h_p[0] = st.cur_pos;
+    for (int k = 0; k < n_draft; ++k) {
+        h_t[1 + k] = draft_toks[k];
+        h_s[1 + k] = st.slot_id;
+        h_p[1 + k] = st.cur_pos + 1 + k;
+    }
+    cudaMemcpyAsync(d_token_ids_, h_t, (size_t)M * 4, cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(d_slot_ids_, h_s, (size_t)M * 4, cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(d_pos_ids_, h_p, (size_t)M * 4, cudaMemcpyHostToDevice, stream_);
+
+    launch_small_graph_or_eager(M);
+    cudaStreamSynchronize(stream_);
+    ++res.decode_steps;
+
+    int accepted = 0;
+    for (int k = 0; k < n_draft; ++k) {
+        if (h_argmax_pinned_[k] == draft_toks[k]) ++accepted;
+        else break;
+    }
+    if (n_draft > 0) {
+        st.drafter.observe(n_draft, accepted);
+        res.draft_proposed += n_draft;
+        res.draft_accepted += accepted;
+    }
+
+    auto emit = [&](int32_t tid) -> bool {
+        if (tid == tok_.eos_id()) { res.hit_eos = true; return false; }
+        res.token_ids.push_back(tid);
+        if (req.on_token) {
+            std::string piece = tok_.decode_token(tid, true);
+            if (!piece.empty()) req.on_token(piece);
+        }
+        return (int)res.token_ids.size() < req.max_new_tokens && (st.cur_pos + 1) < opts_.max_seq_len;
+    };
+
+    for (int k = 0; k < accepted; ++k) {
+        ++st.cur_pos;
+        st.drafter.append(draft_toks[k]);
+        if (!emit(draft_toks[k])) {
+            st.active = false;
+            free_slot_blocks(st.slot_id);
+            return false;
+        }
+    }
+    int32_t bonus = h_argmax_pinned_[accepted];
+    ++st.cur_pos;
+    st.next_tok = bonus;
+    st.drafter.append(bonus);
+    if (!emit(bonus)) {
+        st.active = false;
+        free_slot_blocks(st.slot_id);
+        return false;
+    }
+    return true;
+}
+
+bool DsocrEngine::cb_step_batch(std::vector<ActiveSlot*>& slots,
+                                std::vector<const GenerateRequest*>& reqs,
+                                std::vector<GenerateResult*>& ress) {
+    std::lock_guard<std::mutex> lk(mu_);
+    int M = (int)slots.size();
+    if (M == 0) return false;
+    int32_t h_t[32], h_s[32], h_p[32];
+    int valid_m = 0;
+    int map_idx[32];
+    for (int i = 0; i < M; ++i) {
+        if (!slots[(size_t)i]->active) continue;
+        if (!ensure_slot_capacity(slots[(size_t)i]->slot_id, slots[(size_t)i]->cur_pos + 1)) {
+            slots[(size_t)i]->active = false;
+            free_slot_blocks(slots[(size_t)i]->slot_id);
+            continue;
+        }
+        h_t[valid_m] = slots[(size_t)i]->next_tok;
+        h_s[valid_m] = slots[(size_t)i]->slot_id;
+        h_p[valid_m] = slots[(size_t)i]->cur_pos;
+        map_idx[valid_m] = i;
+        ++valid_m;
+    }
+    if (valid_m == 0) return false;
+
+    cudaMemcpyAsync(d_token_ids_, h_t, (size_t)valid_m * 4, cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(d_slot_ids_, h_s, (size_t)valid_m * 4, cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(d_pos_ids_, h_p, (size_t)valid_m * 4, cudaMemcpyHostToDevice, stream_);
+
+    launch_small_graph_or_eager(valid_m);
+    cudaStreamSynchronize(stream_);
+
+    for (int j = 0; j < valid_m; ++j) {
+        int i = map_idx[j];
+        ActiveSlot& st = *slots[(size_t)i];
+        const GenerateRequest& req = *reqs[(size_t)i];
+        GenerateResult& res = *ress[(size_t)i];
+        int32_t nxt = h_argmax_pinned_[j];
+        ++res.decode_steps;
+        ++st.cur_pos;
+        if (nxt == tok_.eos_id()) {
+            res.hit_eos = true;
+            st.active = false;
+            free_slot_blocks(st.slot_id);
+        } else {
+            res.token_ids.push_back(nxt);
+            if (req.on_token) {
+                std::string piece = tok_.decode_token(nxt, true);
+                if (!piece.empty()) req.on_token(piece);
+            }
+            st.drafter.append(nxt);
+            st.next_tok = nxt;
+            if ((int)res.token_ids.size() >= req.max_new_tokens || st.cur_pos >= opts_.max_seq_len - 1) {
+                st.active = false;
+                free_slot_blocks(st.slot_id);
+            }
+        }
+    }
+    return true;
+}
+
+void DsocrEngine::cb_release_slot(int slot_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    free_slot_blocks(slot_id);
 }
 
 bool DsocrEngine::verify_against_dump(const std::string& dump_dir, int max_new_tokens, std::string& err) {

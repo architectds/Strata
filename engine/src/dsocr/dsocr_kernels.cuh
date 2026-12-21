@@ -112,16 +112,16 @@ void moe_top6_softmax(const float* logits,
                       cudaStream_t stream);
 
 // Fused GPU-native routed MoE forward for small M (decode / verify, M <= 16, 100% CUDA Graph capturable!):
-//   For M > 1, deduplicates active experts on-device so each expert's weights are read ONCE across all tokens in M!
+//   For M > 1, deduplicates active experts on-device AND uses deterministic fixed-slot reduction (zero atomicAdd drift!).
 void moe_routed_decode_bf16(const __nv_bfloat16* x,
                             const __nv_bfloat16* exp_gu_w,
                             const __nv_bfloat16* exp_down_w,
                             const int32_t* topk_idx,
                             const float* topk_wt,
                             float* scratch_act,    // [M * K * MI] FP32
-                            int32_t* grp_meta,     // [64 * (1 + 32)] int32 (cnt + toks[16] + slots[16])
+                            int32_t* grp_meta,     // [64 * 33] int32
                             float* grp_wts,        // [64 * 16] float
-                            float* acc_f32,        // [M * H] FP32
+                            float* slot_out_f32,   // [M * K * H] FP32 (deterministic slot buffer, zero atomicAdd!)
                             __nv_bfloat16* residual,
                             int M, int H, int MI, int E, int K,
                             cudaStream_t stream);

@@ -720,14 +720,14 @@ moe_gu_grouped_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
-// Reads expert e's Down weights ONCE for ALL cnt tokens assigned to expert e!
+// Reads expert e's Down weights ONCE for ALL cnt tokens assigned to expert e, writing into deterministic slot_out_f32[mk_slot, h]!
 template <int MAX_C>
 __global__ void __launch_bounds__(256)
 moe_down_grouped_kernel(const float* __restrict__ scratch_act,
                         const __nv_bfloat16* __restrict__ exp_down_w,
                         const int32_t* __restrict__ grp_meta,
                         const float* __restrict__ grp_wts,
-                        float* __restrict__ acc_f32,
+                        float* __restrict__ slot_out_f32,
                         int H, int MI) {
     const int e = blockIdx.y;
     const int32_t* meta = grp_meta + e * 33;
@@ -739,14 +739,12 @@ moe_down_grouped_kernel(const float* __restrict__ scratch_act,
     const int h = blockIdx.x * 8 + warp;
     if (h >= H) return;
 
-    int toks[MAX_C];
     int slots[MAX_C];
     float wts[MAX_C];
     float acc[MAX_C];
     const float* gw = grp_wts + e * 16;
 #pragma unroll
     for (int c = 0; c < MAX_C; ++c) {
-        toks[c] = (c < cnt) ? meta[1 + c] : 0;
         slots[c] = (c < cnt) ? meta[17 + c] : 0;
         wts[c] = (c < cnt) ? gw[c] : 0.0f;
         acc[c] = 0.0f;
@@ -769,9 +767,25 @@ moe_down_grouped_kernel(const float* __restrict__ scratch_act,
         if (c < cnt) {
             float s = warp_sum(acc[c]);
             if (lane == 0) {
-                atomicAdd(&acc_f32[(size_t)toks[c] * H + h], wts[c] * s);
+                slot_out_f32[(size_t)slots[c] * H + h] = wts[c] * s;
             }
         }
+    }
+}
+
+// Strict deterministic fixed-order sum over k = 0..K-1 -> adds directly into residual[m, h] (bit-exact with M==1!)
+__global__ void moe_slot_reduce_bf16_kernel(const float* __restrict__ slot_out_f32,
+                                            __nv_bfloat16* __restrict__ residual,
+                                            int M, int H, int K) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    __nv_bfloat16* res = residual + (size_t)m * H;
+    for (int h = threadIdx.x; h < H; h += blockDim.x) {
+        float sum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            sum += slot_out_f32[(size_t)(m * K + k) * H + h];
+        }
+        res[h] = f2bf(bf2f(res[h]) + sum);
     }
 }
 
@@ -1735,7 +1749,7 @@ void moe_routed_decode_bf16(const __nv_bfloat16* x,
                             float* scratch_act,
                             int32_t* grp_meta,
                             float* grp_wts,
-                            float* acc_f32,
+                            float* slot_out_f32,
                             __nv_bfloat16* residual,
                             int M, int H, int MI, int E, int K,
                             cudaStream_t stream) {
@@ -1747,24 +1761,22 @@ void moe_routed_decode_bf16(const __nv_bfloat16* x,
         return;
     }
 
-    // M = 2..16: deduplicate active experts on GPU so every expert weight is read ONCE across all M tokens!
+    // M = 2..16: deduplicate active experts on GPU + strict deterministic fixed-slot reduction (zero atomicAdd drift!)
     moe_build_group_kernel<<<1, E, 0, stream>>>(topk_idx, topk_wt, grp_meta, grp_wts, M, E, K);
-    cudaMemsetAsync(acc_f32, 0, (size_t)M * H * sizeof(float), stream);
 
     dim3 g1((MI + 7) / 8, E);
     dim3 g2((H + 7) / 8, E);
     if (M <= 4) {
         moe_gu_grouped_kernel<4><<<g1, 256, 0, stream>>>(x, exp_gu_w, grp_meta, scratch_act, H, MI);
-        moe_down_grouped_kernel<4><<<g2, 256, 0, stream>>>(scratch_act, exp_down_w, grp_meta, grp_wts, acc_f32, H, MI);
+        moe_down_grouped_kernel<4><<<g2, 256, 0, stream>>>(scratch_act, exp_down_w, grp_meta, grp_wts, slot_out_f32, H, MI);
     } else if (M <= 8) {
         moe_gu_grouped_kernel<8><<<g1, 256, 0, stream>>>(x, exp_gu_w, grp_meta, scratch_act, H, MI);
-        moe_down_grouped_kernel<8><<<g2, 256, 0, stream>>>(scratch_act, exp_down_w, grp_meta, grp_wts, acc_f32, H, MI);
+        moe_down_grouped_kernel<8><<<g2, 256, 0, stream>>>(scratch_act, exp_down_w, grp_meta, grp_wts, slot_out_f32, H, MI);
     } else {
         moe_gu_grouped_kernel<16><<<g1, 256, 0, stream>>>(x, exp_gu_w, grp_meta, scratch_act, H, MI);
-        moe_down_grouped_kernel<16><<<g2, 256, 0, stream>>>(scratch_act, exp_down_w, grp_meta, grp_wts, acc_f32, H, MI);
+        moe_down_grouped_kernel<16><<<g2, 256, 0, stream>>>(scratch_act, exp_down_w, grp_meta, grp_wts, slot_out_f32, H, MI);
     }
-    size_t nh = (size_t)M * H;
-    add_f32_to_bf16_kernel<<<(unsigned)((nh + 255) / 256), 256, 0, stream>>>(residual, acc_f32, nh);
+    moe_slot_reduce_bf16_kernel<<<M, 256, 0, stream>>>(slot_out_f32, residual, M, H, K);
 }
 
 void moe_routed_q8_bf16(const __nv_bfloat16* x,
