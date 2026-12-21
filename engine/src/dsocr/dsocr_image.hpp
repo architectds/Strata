@@ -209,6 +209,19 @@ inline void pad_and_normalize_chw(const RgbImage& src, int target_size, std::vec
     // Fill with gray=127 normalized: (127/255 - 0.5)/0.5 = -0.00392157f (matches ImageOps.pad color=(127,127,127))
     const float pad_val = (127.0f / 255.0f - 0.5f) / 0.5f;
     const size_t plane = (size_t)target_size * target_size;
+
+    // Exact 1:1 bypass when input is already target_size x target_size (e.g. PIL ImageOps.pad done upstream):
+    // bit-identical to PyTorch transforms.ToTensor() -> Normalize(0.5, 0.5)!
+    if (sw == target_size && sh == target_size) {
+        out_chw.resize(3 * plane);
+        for (size_t i = 0; i < plane; ++i) {
+            out_chw[0 * plane + i] = ((float)src.rgb[3 * i + 0] / 255.0f - 0.5f) / 0.5f;
+            out_chw[1 * plane + i] = ((float)src.rgb[3 * i + 1] / 255.0f - 0.5f) / 0.5f;
+            out_chw[2 * plane + i] = ((float)src.rgb[3 * i + 2] / 255.0f - 0.5f) / 0.5f;
+        }
+        return;
+    }
+
     out_chw.assign(3 * plane, pad_val);
 
     // Separable bicubic resize (with antialiasing support when downsampling)

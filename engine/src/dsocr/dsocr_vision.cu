@@ -162,8 +162,9 @@ struct VisionWorkspace {
     __nv_bfloat16* d_mlp = nullptr;            // max: [16384 * 3072] (100.7 MB)
     __nv_bfloat16* d_attn_out = nullptr;       // [19600 * 768] (30.1 MB)
     __nv_bfloat16* d_qkv_t = nullptr;          // [3 * 19600 * 768] (90.3 MB, transposed [3, BH, HW, 64])
-    __nv_bfloat16* d_s_tile = nullptr;         // [max(512 * 16384, 16 * 1025 * 1025)] (~34 MB, L2-resident!)
-    float* d_inv_sum = nullptr;                // [max(512, 16 * 1025, 1200 * 196)] (~1 MB)
+    float* d_s_f32 = nullptr;                  // [max(256 * 16384, 8 * 1025 * 1025)] FP32 (~33.6 MB, exact softmax!)
+    __nv_bfloat16* d_s_tile = nullptr;         // same element count in BF16 (~16.8 MB, normalized P!)
+    float* d_inv_sum = nullptr;                // kept for API symmetry (unused by normalized FP32 softmax)
     float* d_rel_h = nullptr;                  // [12 * 16384 * 128] FP32 (100.7 MB)
     float* d_rel_w = nullptr;                  // [12 * 16384 * 128] FP32 (100.7 MB)
     __nv_bfloat16* d_sam_out = nullptr;        // [1024 * 1024] (2 MB)
@@ -177,7 +178,7 @@ struct VisionWorkspace {
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
         cf(d_img_f32); cf(d_img_bf16); cf(d_im2col);
         cf(d_x); cf(d_norm); cf(d_qkv); cf(d_mlp); cf(d_attn_out);
-        cf(d_qkv_t); cf(d_s_tile); cf(d_inv_sum);
+        cf(d_qkv_t); cf(d_s_f32); cf(d_s_tile); cf(d_inv_sum);
         cf(d_rel_h); cf(d_rel_w);
         cf(d_sam_out); cf(d_clip_x); cf(d_clip_2048); cf(d_proj_out);
         alloc_img_size = 0;
@@ -275,9 +276,10 @@ struct VisionWorkspace {
         if (!alloc(&d_mlp,      max_mlp)) return false;
         if (!alloc(&d_attn_out, std::max<size_t>((size_t)HW_pad * 768, (size_t)clip_S * 1024))) return false;
         if (!alloc(&d_qkv_t,    max_qkv)) return false;
-        size_t max_s_tile = std::max<size_t>({(size_t)512 * HW, (size_t)16 * clip_S * clip_S, (size_t)128 * ws * ws * ws * ws});
+        size_t max_s_tile = std::max<size_t>({(size_t)256 * HW, (size_t)8 * clip_S * clip_S, (size_t)64 * ws * ws * ws * ws});
+        if (!alloc(&d_s_f32,    max_s_tile)) return false;
         if (!alloc(&d_s_tile,   max_s_tile)) return false;
-        size_t max_inv = std::max<size_t>({(size_t)512, (size_t)16 * clip_S, (size_t)128 * ws * ws});
+        size_t max_inv = std::max<size_t>({(size_t)256, (size_t)8 * clip_S, (size_t)64 * ws * ws});
         if (!alloc(&d_inv_sum,  max_inv)) return false;
         if (!alloc(&d_rel_h,    max_rel)) return false;
         if (!alloc(&d_rel_w,    max_rel)) return false;
@@ -346,7 +348,7 @@ bool run_deepencoder_gpu(VisionWorkspace* vw,
             kernels::bf16_linear(cublas, vw->d_mlp, blk.qkv_w, blk.qkv_b, vw->d_qkv, M_win, 2304, 768, false, stream);
             kernels::sam_rel_flash_attn_bf16(cublas, vw->d_qkv, blk.rel_pos_h, blk.rel_pos_w,
                                              vw->d_rel_h, vw->d_rel_w,
-                                             vw->d_qkv_t, vw->d_s_tile, vw->d_inv_sum,
+                                             vw->d_qkv_t, vw->d_s_f32, vw->d_s_tile, vw->d_inv_sum,
                                              vw->d_attn_out,
                                              nW, ws, ws, cfg.sam_num_heads, 64, stream);
             kernels::bf16_linear(cublas, vw->d_attn_out, blk.proj_w, blk.proj_b, vw->d_mlp, M_win, 768, 768, false, stream);
@@ -355,7 +357,7 @@ bool run_deepencoder_gpu(VisionWorkspace* vw,
             kernels::bf16_linear(cublas, vw->d_norm, blk.qkv_w, blk.qkv_b, vw->d_qkv, HW, 2304, 768, false, stream);
             kernels::sam_rel_flash_attn_bf16(cublas, vw->d_qkv, vw->d_sam_rel_h_glob[glob_k], vw->d_sam_rel_w_glob[glob_k],
                                              vw->d_rel_h, vw->d_rel_w,
-                                             vw->d_qkv_t, vw->d_s_tile, vw->d_inv_sum,
+                                             vw->d_qkv_t, vw->d_s_f32, vw->d_s_tile, vw->d_inv_sum,
                                              vw->d_attn_out,
                                              1, S, S, cfg.sam_num_heads, 64, stream);
             ++glob_k;
@@ -405,7 +407,7 @@ bool run_deepencoder_gpu(VisionWorkspace* vw,
         const auto& cl = w.clip_layers[(size_t)i];
         kernels::layernorm_bf16(vw->d_clip_x, cl.ln1_w, cl.ln1_b, vw->d_norm, clip_S, 1024, cfg.clip_ln_eps, stream);
         kernels::bf16_linear(cublas, vw->d_norm, cl.qkv_w, cl.qkv_b, vw->d_qkv, clip_S, 3072, 1024, false, stream);
-        kernels::clip_flash_attn_bf16(cublas, vw->d_qkv, vw->d_qkv_t, vw->d_s_tile, vw->d_inv_sum,
+        kernels::clip_flash_attn_bf16(cublas, vw->d_qkv, vw->d_qkv_t, vw->d_s_f32, vw->d_s_tile, vw->d_inv_sum,
                                       vw->d_attn_out, clip_S, cfg.clip_num_heads, 64, stream);
         kernels::bf16_linear(cublas, vw->d_attn_out, cl.out_w, cl.out_b, vw->d_clip_x, clip_S, 1024, 1024, true, stream);
 
