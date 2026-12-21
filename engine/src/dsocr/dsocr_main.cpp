@@ -25,7 +25,7 @@ static void print_usage(const char* prog) {
         "  --image-size <int>       DeepEncoder input size (default: 2048)\n"
         "  --preprocess             Enable 4-zone local-contrast gate (preprocess_v2)\n"
         "  --max-tokens <int>       Max new tokens (default: 4096)\n"
-        "  --spec-k <int>           Speculative draft length (default: 3; 0 disables)\n"
+        "  --spec-k <int>           Adaptive speculative draft cap (default: 5; 0 disables)\n"
         "  --moe-q8                 Selective Q8_0 (group-32 INT8) on ONLY the 64 routed MoE experts (-2.1 GiB VRAM)\n"
         "  --no-cuda-graphs         Disable CUDA Graphs\n"
         "  --max-batch <int>        Max concurrent batch slots (default: 16)\n"

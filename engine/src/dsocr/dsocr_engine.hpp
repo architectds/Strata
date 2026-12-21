@@ -41,7 +41,7 @@ struct EngineOptions {
     size_t kv_cache_bytes = 2ull << 30;  // 2.0 GiB paged KV pool (~34,944 tokens -> fits <9 GiB total on L4!)
     int block_size = 16;         // Paged KV block size
     int image_size = 2048;       // Global DeepEncoder size (2048 recommended for Unlimited-SVG)
-    int spec_k = 3;              // Speculative draft length (0 disables spec; 3 = optimal sweet spot on L4!)
+    int spec_k = 5;              // Adaptive speculative draft cap (0 disables; 5 = optimal sweet spot for Drafter v2!)
     bool moe_q8 = false;         // Quantize ONLY the 64 routed MoE experts to group-32 INT8 Q8_0 (-2.1 GiB VRAM, ~1.8x faster MoE!)
     bool use_cuda_graphs = true; // Capture CUDA graphs for decode & speculative verify
     bool verbose = true;
@@ -160,6 +160,7 @@ private:
     DsocrWeights weights_;
     EngineOptions opts_;
     DsocrDrafter::StaticPrior svg_prior_;
+    DsocrDrafter::VocabInfo drafter_vocab_;
 
     cublasHandle_t cublas_ = nullptr;
     cudaStream_t stream_ = nullptr;
