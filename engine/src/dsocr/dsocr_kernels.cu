@@ -939,44 +939,6 @@ moe_down_q8_m1_kernel(const int8_t* __restrict__ aq,
     if (lane == 0) residual[h] = f2bf(bf2f(residual[h]) + total);
 }
 
-// Prefill Q8_0 down_proj + scatter-add for M > 16
-__global__ void __launch_bounds__(256)
-moe_down_q8_direct_scatter_kernel(const int8_t* __restrict__ aq,
-                                  const float* __restrict__ asc,
-                                  const int8_t* __restrict__ exp_down_q8,
-                                  const __half* __restrict__ exp_down_sc,
-                                  const int32_t* __restrict__ topk_idx,
-                                  const float* __restrict__ topk_wt,
-                                  float* __restrict__ acc_f32,
-                                  int M, int H, int MI, int K) {
-    const int mk = blockIdx.y;
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int h = blockIdx.x * 8 + warp;
-    if (mk >= M * K || h >= H) return;
-
-    const int m = mk / K;
-    const int e = topk_idx[mk];
-    const float wt = topk_wt[mk];
-    const int MI16 = MI >> 4;
-    const int MIg = MI >> 5;
-
-    const int4* a4 = reinterpret_cast<const int4*>(aq + (size_t)mk * MI);
-    const float* as = asc + (size_t)mk * MIg;
-    const size_t row_d = (size_t)e * H + h;
-    const int4* wd = reinterpret_cast<const int4*>(exp_down_q8 + row_d * MI);
-    const __half* sd = exp_down_sc + row_d * MIg;
-
-    float acc = 0.0f;
-    for (int k = lane; k < MI16; k += 32) {
-        const int g = k >> 1;
-        int id = dp4a_16(a4[k], wd[k]);
-        acc = fmaf((float)id, __half2float(sd[g]) * as[g], acc);
-    }
-    acc = warp_sum(acc);
-    if (lane == 0) atomicAdd(&acc_f32[(size_t)m * H + h], wt * acc);
-}
-
 // Expert-Deduplicated Grouped Q8_0 Gate+Up+SwiGLU for M = 2..16 (100% CUDA Graph capturable!)
 template <int MAX_C>
 __global__ void __launch_bounds__(256)
