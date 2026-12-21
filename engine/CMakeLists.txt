@@ -1207,3 +1207,12 @@ if(STRATA_BUILD_NEMOCHONK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemochonk/
   endif()
   add_subdirectory(src/nemochonk nemochonk)
 endif()
+
+# ---- strata-dsocr: DeepseekOCRForCausalLM (Unlimited-SVG & DeepSeek-OCR) native CUDA engine ----
+option(STRATA_BUILD_DSOCR "Build strata-dsocr: DeepseekOCR / Unlimited-SVG native CUDA engine" OFF)
+if(STRATA_BUILD_DSOCR AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/dsocr/CMakeLists.txt")
+  if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906)
+    message(FATAL_ERROR "STRATA_BUILD_DSOCR requires native NVIDIA CUDA (STRATA_ENABLE_CUDA=ON and STRATA_HIP_GFX906=OFF)")
+  endif()
+  add_subdirectory(src/dsocr dsocr)
+endif()
