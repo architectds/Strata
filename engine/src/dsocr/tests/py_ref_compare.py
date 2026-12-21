@@ -20,6 +20,27 @@ import numpy as np
 
 def run_pytorch_dump(model_dir: str, image_path: str, dump_dir: str, img_size: int, max_tokens: int):
     import torch
+    if not hasattr(torch.jit, "script"):
+        torch.jit.script = lambda fn: fn
+    import safetensors
+    _orig_safe_open = safetensors.safe_open
+    class _PatchedSafeOpen:
+        def __init__(self, *a, **kw):
+            self._ctx = _orig_safe_open(*a, **kw)
+        def __enter__(self):
+            f = self._ctx.__enter__()
+            if f.metadata() is None:
+                orig_meta = f.metadata
+                class _Wrap:
+                    def __getattr__(self, k): return getattr(f, k)
+                    def metadata(self): return orig_meta() or {"format": "pt"}
+                return _Wrap()
+            return f
+        def __exit__(self, *a):
+            return self._ctx.__exit__(*a)
+    safetensors.safe_open = _PatchedSafeOpen
+    import transformers.modeling_utils as _tmu
+    _tmu.safe_open = _PatchedSafeOpen
     from PIL import Image, ImageOps
     from torchvision import transforms
     from transformers import AutoModel, AutoTokenizer
@@ -97,6 +118,11 @@ def run_pytorch_dump(model_dir: str, image_path: str, dump_dir: str, img_size: i
     np.array(gen, dtype=np.int32).tofile(os.path.join(dump_dir, "pt_gen_ids.bin"))
     print(f"[PyTorch] vision={vis_ms:.1f}ms | gen({len(gen)}): {gen[:16]} ...")
     print(f"[PyTorch] text preview: {tok.decode(gen)!r}")
+    # Free PyTorch GPU memory before launching strata-dsocr in the same L4 process!
+    import gc
+    del model, pkv, embeds, out0, sam_out, clip_out, vis_embeds, x_bf
+    gc.collect()
+    torch.cuda.empty_cache()
 
 
 def compare_dumps(dump_dir: str):
@@ -144,7 +170,7 @@ def main():
     if not args.skip_pytorch:
         run_pytorch_dump(args.model, args.image, args.dump_dir, args.image_size, args.tokens)
 
-    cmd = [args.bin, "--model", args.model, "--verify-dump", args.dump_dir, "--max-tokens", str(args.tokens)]
+    cmd = [args.bin, "--model", args.model, "--kv-mb", "512", "--verify-dump", args.dump_dir, "--max-tokens", str(args.tokens)]
     print("\nRunning:", " ".join(cmd))
     subprocess.run(cmd, check=True)
     compare_dumps(args.dump_dir)

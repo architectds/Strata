@@ -137,6 +137,10 @@ void DsocrEngine::seed_default_svg_prior() {
         "      <polygon points=\"150 350 244 350 205 455 365 455 324 350 418 350\"/>\n"
         "      <line x1=\"100\" y1=\"200\" x2=\"300\" y2=\"200\"/>\n"
         "      <line x1=\"100\" y1=\"200\" x2=\"100\" y2=\"400\" stroke-dasharray=\"12 8\"/>\n"
+        "    <g id=\"front-view\">\n"
+        "      <polygon points=\"150 350 418 350 418 668 150 668\"/>\n"
+        "      <polyline points=\"230 668 230 509 338 509 338 668\"/>\n"
+        "      <line x1=\"100\" y1=\"200\" x2=\"300\" y2=\"200\" stroke-dasharray=\"11 6\"/>\n"
         "      <rect x=\"100\" y=\"200\" width=\"200\" height=\"200\"/>\n"
         "      <circle cx=\"200\" cy=\"300\" r=\"50\"/>\n"
         "      <path d=\"M 100 200 L 300 200 L 300 400 Z\" fill=\"none\" stroke=\"#222\" stroke-width=\"4\"/>\n"
@@ -148,8 +152,13 @@ void DsocrEngine::seed_default_svg_prior() {
         "      <line x1=\"500\" y1=\"200\" x2=\"700\" y2=\"200\"/>\n"
         "    </g>\n"
         "  </g>\n"
-        "  <g id=\"dimensions\" fill=\"#333\" stroke=\"#555\" stroke-width=\"2\" font-family=\"sans-serif\" font-size=\"28\" text-anchor=\"middle\">\n"
-        "    <line x1=\"100\" y1=\"150\" x2=\"300\" y2=\"150\" marker-start=\"url(#dimension-arrow)\" marker-end=\"url(#dimension-arrow)\"/>\n"
+        "  <g id=\"dimension-extension-lines\" fill=\"none\" stroke=\"#777\" stroke-width=\"3\">\n"
+        "    <line x1=\"205\" y1=\"278\" x2=\"205\" y2=\"455\"/>\n"
+        "  </g>\n"
+        "  <g id=\"dimension-arrows\" fill=\"none\" stroke=\"#777\" stroke-width=\"3\" marker-start=\"url(#dimension-arrow)\" marker-end=\"url(#dimension-arrow)\">\n"
+        "    <line x1=\"205\" y1=\"289\" x2=\"364\" y2=\"289\"/>\n"
+        "  </g>\n"
+        "  <g id=\"dimension-labels\" fill=\"#666\" font-family=\"Arial, sans-serif\" font-size=\"27\" text-anchor=\"middle\">\n"
         "    <text x=\"200\" y=\"140\">50</text>\n"
         "    <text x=\"925\" y=\"387\" transform=\"rotate(-90 925 387)\">20</text>\n"
         "  </g>\n"
@@ -158,6 +167,21 @@ void DsocrEngine::seed_default_svg_prior() {
     std::vector<std::vector<int32_t>> seqs;
     for (const char* t : kSvgTemplates) seqs.push_back(tok_.encode(t));
     svg_prior_.train_from_sequences(seqs);
+
+    // Precompute Drafter v2 vocab bitsets once (zero per-token string decode during generation!)
+    const size_t V = tok_.vocab_size();
+    drafter_vocab_.is_num.assign(V, 0);
+    drafter_vocab_.has_nl.assign(V, 0);
+    for (size_t i = 0; i < V; ++i) {
+        std::string piece = tok_.decode_token((int32_t)i, false);
+        if (piece.empty()) continue;
+        bool all_digits = true;
+        for (unsigned char c : piece) {
+            if (c == '\n') drafter_vocab_.has_nl[i] = 1;
+            if (c < '0' || c > '9') all_digits = false;
+        }
+        if (all_digits) drafter_vocab_.is_num[i] = 1;
+    }
 }
 
 bool DsocrEngine::alloc_runtime_buffers(std::string& err) {
@@ -485,8 +509,8 @@ void DsocrEngine::launch_small_graph_or_eager(int M) {
         }
     }
     // Capture graph for this M (inputs in d_token_ids_/d_slot_ids_/d_pos_ids_ are already valid!)
-    // First run one eager warmup pass ONLY if M > 8 (cuBLAS path) so internal workspace is initialized.
-    if (M > 8) {
+    // All M <= 16 use our pure-CUDA bf16_gemv_kernel (zero cuBLAS workspace) -> 100% CUDA Graph capturable!
+    if (M > 16) {
         forward_step_small(M, true);
         return;
     }
@@ -581,6 +605,7 @@ bool DsocrEngine::generate(const GenerateRequest& req, GenerateResult& out, std:
 
     DsocrDrafter drafter(tok_.digit0());
     drafter.attach_prior(&svg_prior_);
+    drafter.attach_vocab(&drafter_vocab_);
 
     auto emit = [&](int32_t tid) -> bool {
         if (tid == tok_.eos_id()) {
@@ -944,6 +969,7 @@ bool DsocrEngine::cb_prefill_slot(int slot_id, const GenerateRequest& req, const
     st.active = false;
     st.drafter.reset();
     st.drafter.attach_prior(&svg_prior_);
+    st.drafter.attach_vocab(&drafter_vocab_);
     free_slot_blocks(slot_id);
 
     const int img_size = (req.image_size > 0) ? req.image_size : opts_.image_size;

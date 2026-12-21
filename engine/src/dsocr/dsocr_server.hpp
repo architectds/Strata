@@ -304,26 +304,8 @@ private:
                 }
             }
 
-            // 2. Prefill newly arrived requests into free slots
+            // 2. Prefill newly arrived requests into free slots (CPU image prep already done asynchronously on HTTP threads!)
             if (!newly_arrived.empty()) {
-                // Parallel CPU image prep if multiple arrived simultaneously
-                if (newly_arrived.size() > 1) {
-                    std::vector<std::thread> prep_threads;
-                    for (auto& j : newly_arrived) {
-                        if (!j->has_image) continue;
-                        prep_threads.emplace_back([&, j]() {
-                            int sz = (j->req.image_size > 0) ? j->req.image_size : engine_.options().image_size;
-                            if (j->req.preprocess) {
-                                RgbImage cleaned = preprocess_v2(j->owned_image);
-                                pad_and_normalize_chw(cleaned, sz, j->prepped_chw);
-                            } else {
-                                pad_and_normalize_chw(j->owned_image, sz, j->prepped_chw);
-                            }
-                        });
-                    }
-                    for (auto& t : prep_threads) t.join();
-                }
-
                 for (auto& j : newly_arrived) {
                     int free_s = -1;
                     for (int s = 0; s < max_b; ++s) {
@@ -451,6 +433,7 @@ private:
         job->t_start = std::chrono::steady_clock::now();
         job->req.max_new_tokens = srv_detail::extract_json_int(body, "max_tokens", 4096);
         job->req.preprocess = srv_detail::extract_json_bool(body, "preprocess", false);
+        job->req.spec_k = srv_detail::extract_json_int(body, "spec_k", -1);
         bool stream = srv_detail::extract_json_bool(body, "stream", false);
 
         // Parse prompt text & optional base64 data URI image_url
@@ -472,6 +455,20 @@ private:
                     return;
                 }
                 job->has_image = true;
+                // Run CPU preprocess + 2048x2048 pad/normalize asynchronously on this HTTP worker thread
+                // BEFORE locking q_mu_, so incoming images NEVER stall active GPU continuous-batching slots!
+                auto tp0 = std::chrono::steady_clock::now();
+                int sz = (job->req.image_size > 0) ? job->req.image_size : engine_.options().image_size;
+                if (job->req.preprocess) {
+                    RgbImage cleaned = preprocess_v2(job->owned_image);
+                    pad_and_normalize_chw(cleaned, sz, job->prepped_chw);
+                } else {
+                    pad_and_normalize_chw(job->owned_image, sz, job->prepped_chw);
+                }
+                job->res.image_prep_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+                // Free raw RGB buffer early once normalized float32 CHW tensor is ready
+                job->owned_image.rgb.clear();
+                job->owned_image.rgb.shrink_to_fit();
             }
         }
         if (text_prompt.empty()) {

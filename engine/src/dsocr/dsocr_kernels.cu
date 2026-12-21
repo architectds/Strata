@@ -631,7 +631,7 @@ moe_down_reduce_m1_kernel(const float* __restrict__ scratch_act,
         float acc = 0.0f;
         for (int k = lane; k < MI8; k += 32) acc += dot8_f32_bf16(ap + k * 8, wd[k]);
         acc = warp_sum(acc);
-        if (lane == 0) total += wt * acc;
+        if (lane == 0) total = __fadd_rn(total, __fmul_rn(wt, acc));
     }
     if (lane == 0) residual[h] = f2bf(bf2f(residual[h]) + total);
 }
@@ -767,7 +767,7 @@ moe_down_grouped_kernel(const float* __restrict__ scratch_act,
         if (c < cnt) {
             float s = warp_sum(acc[c]);
             if (lane == 0) {
-                slot_out_f32[(size_t)slots[c] * H + h] = wts[c] * s;
+                slot_out_f32[(size_t)slots[c] * H + h] = __fmul_rn(wts[c], s);
             }
         }
     }
@@ -783,7 +783,7 @@ __global__ void moe_slot_reduce_bf16_kernel(const float* __restrict__ slot_out_f
     for (int h = threadIdx.x; h < H; h += blockDim.x) {
         float sum = 0.0f;
         for (int k = 0; k < K; ++k) {
-            sum += slot_out_f32[(size_t)(m * K + k) * H + h];
+            sum = __fadd_rn(sum, slot_out_f32[(size_t)(m * K + k) * H + h]);
         }
         res[h] = f2bf(bf2f(res[h]) + sum);
     }
@@ -948,7 +948,7 @@ moe_down_q8_m1_kernel(const int8_t* __restrict__ aq,
             acc = fmaf((float)id, __half2float(sd[g]) * as[g], acc);
         }
         acc = warp_sum(acc);
-        if (lane == 0) total += wt * acc;
+        if (lane == 0) total = __fadd_rn(total, __fmul_rn(wt, acc));
     }
     if (lane == 0) residual[h] = f2bf(bf2f(residual[h]) + total);
 }
@@ -1093,19 +1093,23 @@ __global__ void moe_gather_rows_kernel(const __nv_bfloat16* __restrict__ x,
     for (int i = threadIdx.x; i < H; i += blockDim.x) dst[i] = src[i];
 }
 
-__global__ void moe_scatter_add_kernel(const __nv_bfloat16* __restrict__ exp_out,
-                                       const int32_t* __restrict__ perm_tok,
-                                       const float* __restrict__ perm_wt,
-                                       float* __restrict__ acc_f32,
-                                       int total_rows, int H) {
-    int r = blockIdx.x;
-    if (r >= total_rows) return;
-    int m = perm_tok[r];
-    float wt = perm_wt[r];
-    const __nv_bfloat16* src = exp_out + (size_t)r * H;
-    float* dst = acc_f32 + (size_t)m * H;
+// Deterministic fixed-order k=0..K-1 reduction for prefill MoE (zero atomicAdd, zero cudaMemset!)
+__global__ void moe_prefill_gather_reduce_kernel(const __nv_bfloat16* __restrict__ exp_out,
+                                                 const int32_t* __restrict__ tok_slot_row,
+                                                 const float* __restrict__ topk_wt,
+                                                 __nv_bfloat16* __restrict__ residual,
+                                                 int M, int H, int K) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+    __nv_bfloat16* res = residual + (size_t)m * H;
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        atomicAdd(&dst[i], wt * bf2f(src[i]));
+        float sum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            int r = tok_slot_row[m * K + k];
+            float wt = topk_wt[m * K + k];
+            sum = __fadd_rn(sum, __fmul_rn(wt, bf2f(exp_out[(size_t)r * H + i])));
+        }
+        res[i] = f2bf(bf2f(res[i]) + sum);
     }
 }
 
@@ -1617,12 +1621,13 @@ void bf16_linear(cublasHandle_t cublas,
                  int M, int N, int K,
                  bool add_residual,
                  cudaStream_t stream) {
-    if (M <= 8 && (K & 7) == 0) {
+    if (M <= 16 && (K & 7) == 0) {
         dim3 grid((N + 7) / 8);
         int add = add_residual ? 1 : 0;
-        if (M == 1)      bf16_gemv_kernel<1, false><<<grid, 256, 0, stream>>>(X, W, bias, Y, M, N, K, add);
-        else if (M <= 4) bf16_gemv_kernel<4, false><<<grid, 256, 0, stream>>>(X, W, bias, Y, M, N, K, add);
-        else             bf16_gemv_kernel<8, false><<<grid, 256, 0, stream>>>(X, W, bias, Y, M, N, K, add);
+        if (M == 1)       bf16_gemv_kernel<1, false><<<grid, 256, 0, stream>>>(X, W, bias, Y, M, N, K, add);
+        else if (M <= 4)  bf16_gemv_kernel<4, false><<<grid, 256, 0, stream>>>(X, W, bias, Y, M, N, K, add);
+        else if (M <= 8)  bf16_gemv_kernel<8, false><<<grid, 256, 0, stream>>>(X, W, bias, Y, M, N, K, add);
+        else              bf16_gemv_kernel<16, false><<<grid, 256, 0, stream>>>(X, W, bias, Y, M, N, K, add);
         return;
     }
     cublasSetStream(cublas, stream);
@@ -1649,11 +1654,12 @@ void bf16_linear_f32out(cublasHandle_t cublas,
                         float* Y,
                         int M, int N, int K,
                         cudaStream_t stream) {
-    if (M <= 8 && (K & 7) == 0) {
+    if (M <= 16 && (K & 7) == 0) {
         dim3 grid((N + 7) / 8);
-        if (M == 1)      bf16_gemv_kernel<1, true><<<grid, 256, 0, stream>>>(X, W, nullptr, Y, M, N, K, 0);
-        else if (M <= 4) bf16_gemv_kernel<4, true><<<grid, 256, 0, stream>>>(X, W, nullptr, Y, M, N, K, 0);
-        else             bf16_gemv_kernel<8, true><<<grid, 256, 0, stream>>>(X, W, nullptr, Y, M, N, K, 0);
+        if (M == 1)       bf16_gemv_kernel<1, true><<<grid, 256, 0, stream>>>(X, W, nullptr, Y, M, N, K, 0);
+        else if (M <= 4)  bf16_gemv_kernel<4, true><<<grid, 256, 0, stream>>>(X, W, nullptr, Y, M, N, K, 0);
+        else if (M <= 8)  bf16_gemv_kernel<8, true><<<grid, 256, 0, stream>>>(X, W, nullptr, Y, M, N, K, 0);
+        else              bf16_gemv_kernel<16, true><<<grid, 256, 0, stream>>>(X, W, nullptr, Y, M, N, K, 0);
         return;
     }
     cublasSetStream(cublas, stream);
@@ -1717,8 +1723,8 @@ void mha_decode_paged_bf16(const __nv_bfloat16* qkv, const __nv_bfloat16* kv_cac
                            int num_heads, int head_dim, int block_size, int max_blocks_per_slot,
                            cudaStream_t stream) {
     float scale = 1.0f / std::sqrt((float)head_dim);
-    // Use G=8 KV splits for M <= 4 (80..320 CTAs fill all 58 SMs on L4); G=4 for M=5..8; G=1 for M > 8
-    int n_splits = (M <= 4) ? kKvSplits : (M <= 8 ? 4 : 1);
+    // Fixed G=8 KV splits for ALL M=1..16 -> 100% bit-exact softmax reduction order across B=1/4/8/16 and spec-k!
+    const int n_splits = kKvSplits;
     dim3 grid(num_heads, M, n_splits);
     mha_decode_split_kernel<<<grid, 256, 0, stream>>>(
         qkv, kv_cache, block_tables, slot_ids, pos_ids, split_scratch, out,
@@ -1871,19 +1877,19 @@ void moe_routed_prefill_q8_bf16(cublasHandle_t cublas,
 
     std::vector<int> cur = offsets;
     std::vector<int32_t> h_perm_tok((size_t)total);
-    std::vector<float> h_perm_wt((size_t)total);
+    std::vector<int32_t> h_tok_slot_row((size_t)total);
     for (int m = 0; m < M; ++m) {
         for (int k = 0; k < K; ++k) {
             int mk = m * K + k;
             int e = h_topk_idx[mk];
             int dst = cur[(size_t)e]++;
             h_perm_tok[(size_t)dst] = m;
-            h_perm_wt[(size_t)dst] = h_topk_wt[mk];
+            h_tok_slot_row[(size_t)mk] = dst;
         }
     }
 
     cudaMemcpyAsync(d_perm_tok, h_perm_tok.data(), (size_t)total * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(d_perm_wt, h_perm_wt.data(), (size_t)total * sizeof(float), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_perm_wt, h_topk_wt, (size_t)total * sizeof(float), cudaMemcpyHostToDevice, stream);
 
     moe_gather_rows_kernel<<<total, 256, 0, stream>>>(x, d_perm_tok, scratch_in, total, H);
 
@@ -1927,11 +1933,8 @@ void moe_routed_prefill_q8_bf16(cublasHandle_t cublas,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
 
-    float* acc_f32 = reinterpret_cast<float*>(scratch_gu);
-    cudaMemsetAsync(acc_f32, 0, (size_t)M * H * sizeof(float), stream);
-    moe_scatter_add_kernel<<<total, 256, 0, stream>>>(scratch_out, d_perm_tok, d_perm_wt, acc_f32, total, H);
-    size_t nh = (size_t)M * H;
-    add_f32_to_bf16_kernel<<<(unsigned)((nh + 255) / 256), 256, 0, stream>>>(residual, acc_f32, nh);
+    cudaMemcpyAsync(d_perm_tok, h_tok_slot_row.data(), (size_t)total * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    moe_prefill_gather_reduce_kernel<<<M, 256, 0, stream>>>(scratch_out, d_perm_tok, d_perm_wt, residual, M, H, K);
 }
 
 void moe_routed_prefill_bf16(cublasHandle_t cublas,
@@ -1957,19 +1960,19 @@ void moe_routed_prefill_bf16(cublasHandle_t cublas,
 
     std::vector<int> cur = offsets;
     std::vector<int32_t> h_perm_tok((size_t)total);
-    std::vector<float> h_perm_wt((size_t)total);
+    std::vector<int32_t> h_tok_slot_row((size_t)total);
     for (int m = 0; m < M; ++m) {
         for (int k = 0; k < K; ++k) {
             int mk = m * K + k;
             int e = h_topk_idx[mk];
             int dst = cur[(size_t)e]++;
             h_perm_tok[(size_t)dst] = m;
-            h_perm_wt[(size_t)dst] = h_topk_wt[mk];
+            h_tok_slot_row[(size_t)mk] = dst;
         }
     }
 
     cudaMemcpyAsync(d_perm_tok, h_perm_tok.data(), (size_t)total * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(d_perm_wt, h_perm_wt.data(), (size_t)total * sizeof(float), cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(d_perm_wt, h_topk_wt, (size_t)total * sizeof(float), cudaMemcpyHostToDevice, stream);
 
     moe_gather_rows_kernel<<<total, 256, 0, stream>>>(x, d_perm_tok, scratch_in, total, H);
 
@@ -2004,11 +2007,8 @@ void moe_routed_prefill_bf16(cublasHandle_t cublas,
                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     }
 
-    float* acc_f32 = reinterpret_cast<float*>(scratch_gu);
-    cudaMemsetAsync(acc_f32, 0, (size_t)M * H * sizeof(float), stream);
-    moe_scatter_add_kernel<<<total, 256, 0, stream>>>(scratch_out, d_perm_tok, d_perm_wt, acc_f32, total, H);
-    size_t nh = (size_t)M * H;
-    add_f32_to_bf16_kernel<<<(unsigned)((nh + 255) / 256), 256, 0, stream>>>(residual, acc_f32, nh);
+    cudaMemcpyAsync(d_perm_tok, h_tok_slot_row.data(), (size_t)total * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
+    moe_prefill_gather_reduce_kernel<<<M, 256, 0, stream>>>(scratch_out, d_perm_tok, d_perm_wt, residual, M, H, K);
 }
 
 void argmax_f32(const float* logits, float* tmp_val, int32_t* tmp_idx,
