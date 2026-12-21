@@ -434,6 +434,7 @@ private:
         job->req.max_new_tokens = srv_detail::extract_json_int(body, "max_tokens", 4096);
         job->req.preprocess = srv_detail::extract_json_bool(body, "preprocess", false);
         job->req.spec_k = srv_detail::extract_json_int(body, "spec_k", -1);
+        job->req.image_size = srv_detail::extract_json_int(body, "image_size", engine_.options().image_size);
         bool stream = srv_detail::extract_json_bool(body, "stream", false);
 
         // Parse prompt text & optional base64 data URI image_url
