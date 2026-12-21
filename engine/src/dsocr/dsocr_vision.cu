@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::dsocr {
@@ -123,18 +124,35 @@ bool upload_f32_as_bf16(const std::vector<float>& h_f32, __nv_bfloat16** d_ptr, 
 
 }  // namespace
 
-struct VisionWorkspace {
-    int img_size = 0;
-    int sam_grid = 0;   // img_size / 16 (128 for 2048px)
-    int out_grid = 0;   // img_size / 64 (32 for 2048px)
-
-    // Precomputed resized position embeddings on GPU
+struct PosEmbedEntry {
     __nv_bfloat16* d_sam_pos = nullptr;        // [sam_grid * sam_grid, 768]
     __nv_bfloat16* d_clip_pos = nullptr;       // [1 + out_grid * out_grid, 1024]
     __nv_bfloat16* d_sam_rel_h_glob[4] = {};   // for global blocks 2, 5, 8, 11: [2*sam_grid-1, 64]
     __nv_bfloat16* d_sam_rel_w_glob[4] = {};
 
-    // Reusable activation buffers (~280 MiB total for 2048x2048!)
+    void release() {
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_sam_pos); cf(d_clip_pos);
+        for (int i = 0; i < 4; ++i) { cf(d_sam_rel_h_glob[i]); cf(d_sam_rel_w_glob[i]); }
+    }
+};
+
+struct VisionWorkspace {
+    int img_size = 0;
+    int alloc_img_size = 0;  // High-water-mark allocation size so 2048 <-> 1024 switches do 0 cudaMalloc/cudaFree!
+    int sam_grid = 0;   // img_size / 16 (128 for 2048px, 64 for 1024px)
+    int out_grid = 0;   // img_size / 64 (32 for 2048px, 16 for 1024px)
+
+    // Cached resized position embeddings per image_size (~8 MiB for 1024px) -> 0.0 ms size switch!
+    std::unordered_map<int, PosEmbedEntry> pos_cache;
+
+    // Active position embedding pointers (non-owning, point into pos_cache[img_size])
+    __nv_bfloat16* d_sam_pos = nullptr;
+    __nv_bfloat16* d_clip_pos = nullptr;
+    __nv_bfloat16* d_sam_rel_h_glob[4] = {};
+    __nv_bfloat16* d_sam_rel_w_glob[4] = {};
+
+    // Reusable activation buffers (~280 MiB total at 2048x2048; reused directly for <= 2048!)
     float* d_img_f32 = nullptr;                // [3 * img_size * img_size]
     __nv_bfloat16* d_img_bf16 = nullptr;       // [3 * img_size * img_size]
     __nv_bfloat16* d_im2col = nullptr;         // max: neck2 = 16384 * 2304 (75.5 MB)
@@ -155,30 +173,39 @@ struct VisionWorkspace {
 
     ~VisionWorkspace() { release(); }
 
-    void release() {
+    void release_scratch() {
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-        cf(d_sam_pos); cf(d_clip_pos);
-        for (int i = 0; i < 4; ++i) { cf(d_sam_rel_h_glob[i]); cf(d_sam_rel_w_glob[i]); }
         cf(d_img_f32); cf(d_img_bf16); cf(d_im2col);
         cf(d_x); cf(d_norm); cf(d_qkv); cf(d_mlp); cf(d_attn_out);
         cf(d_qkv_t); cf(d_s_tile); cf(d_inv_sum);
         cf(d_rel_h); cf(d_rel_w);
         cf(d_sam_out); cf(d_clip_x); cf(d_clip_2048); cf(d_proj_out);
+        alloc_img_size = 0;
+    }
+
+    void release() {
+        for (auto& kv : pos_cache) kv.second.release();
+        pos_cache.clear();
+        d_sam_pos = nullptr; d_clip_pos = nullptr;
+        for (int i = 0; i < 4; ++i) { d_sam_rel_h_glob[i] = nullptr; d_sam_rel_w_glob[i] = nullptr; }
+        release_scratch();
         img_size = 0;
     }
 
     bool init(int target_img_size, const DsocrConfig& cfg, const DsocrWeights& w, cudaStream_t stream, std::string& err) {
         if (img_size == target_img_size) return true;
-        release();
         img_size = target_img_size;
         sam_grid = img_size / cfg.sam_patch_size;
         out_grid = cfg.vision_grid_for(img_size);
 
-        // 1. Precompute resized SAM pos_embed & CLIP pos_embed & SAM global rel_pos_h/w
-        {
+        // 1. Lookup or compute cached resized pos_embeds for target_img_size
+        bool uploaded_pos = false;
+        auto it = pos_cache.find(target_img_size);
+        if (it == pos_cache.end()) {
+            PosEmbedEntry entry;
             std::vector<float> sam_pos_res;
             interp_bicubic_2d_hwc(w.h_sam_pos_base.data(), cfg.sam_base_grid, sam_grid, cfg.sam_embed_dim, sam_pos_res);
-            if (!upload_f32_as_bf16(sam_pos_res, &d_sam_pos, stream, err)) return false;
+            if (!upload_f32_as_bf16(sam_pos_res, &entry.d_sam_pos, stream, err)) { entry.release(); return false; }
 
             std::vector<float> clip_grid_res;
             interp_bicubic_2d_hwc(w.h_clip_pos_base.data() + cfg.clip_embed_dim,
@@ -186,7 +213,7 @@ struct VisionWorkspace {
             std::vector<float> clip_full((size_t)(1 + out_grid * out_grid) * cfg.clip_embed_dim);
             std::copy(w.h_clip_pos_base.begin(), w.h_clip_pos_base.begin() + cfg.clip_embed_dim, clip_full.begin());
             std::copy(clip_grid_res.begin(), clip_grid_res.end(), clip_full.begin() + cfg.clip_embed_dim);
-            if (!upload_f32_as_bf16(clip_full, &d_clip_pos, stream, err)) return false;
+            if (!upload_f32_as_bf16(clip_full, &entry.d_clip_pos, stream, err)) { entry.release(); return false; }
 
             const int glob_idx[4] = {2, 5, 8, 11};
             int dst_rel = 2 * sam_grid - 1;
@@ -196,12 +223,27 @@ struct VisionWorkspace {
                 std::vector<float> rh, rw;
                 interp_linear_1d(w.h_sam_rel_h[(size_t)blk].data(), src_rel, dst_rel, 64, rh);
                 interp_linear_1d(w.h_sam_rel_w[(size_t)blk].data(), src_rel, dst_rel, 64, rw);
-                if (!upload_f32_as_bf16(rh, &d_sam_rel_h_glob[k], stream, err)) return false;
-                if (!upload_f32_as_bf16(rw, &d_sam_rel_w_glob[k], stream, err)) return false;
+                if (!upload_f32_as_bf16(rh, &entry.d_sam_rel_h_glob[k], stream, err)) { entry.release(); return false; }
+                if (!upload_f32_as_bf16(rw, &entry.d_sam_rel_w_glob[k], stream, err)) { entry.release(); return false; }
             }
+            it = pos_cache.emplace(target_img_size, entry).first;
+            uploaded_pos = true;
+        }
+        d_sam_pos = it->second.d_sam_pos;
+        d_clip_pos = it->second.d_clip_pos;
+        for (int k = 0; k < 4; ++k) {
+            d_sam_rel_h_glob[k] = it->second.d_sam_rel_h_glob[k];
+            d_sam_rel_w_glob[k] = it->second.d_sam_rel_w_glob[k];
         }
 
-        // 2. Allocate reusable activation buffers
+        // 2. Allocate reusable activation buffers only when growing past high-water mark
+        if (target_img_size <= alloc_img_size) {
+            if (uploaded_pos) cudaStreamSynchronize(stream);
+            return true;
+        }
+        release_scratch();
+        alloc_img_size = target_img_size;
+
         const int HW = sam_grid * sam_grid;
         const int ws = cfg.sam_window_size;
         const int Hp = ((sam_grid + ws - 1) / ws) * ws;
