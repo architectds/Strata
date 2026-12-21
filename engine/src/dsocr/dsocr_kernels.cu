@@ -1429,22 +1429,24 @@ __global__ void qkv_unpack_d64_kernel(const __nv_bfloat16* __restrict__ qkv,
     reinterpret_cast<uint4*>(v_t + dst_off)[c8] = reinterpret_cast<const uint4*>(src + 2 * D_tot)[c8];
 }
 
-// 2-pass L2-cached Row Softmax (+ optional SAM decomposed rel_h + rel_w bias!):
-//   Input S [num_rows, HW] in BF16 (already scaled by 1/sqrt(d) by cuBLAS alpha!)
-//   Output P [num_rows, HW] in BF16 = exp(S + rel - row_max), plus inv_sum[row] = 1/sum(P).
+// 3-pass L2-cached exact FP32 Row Softmax (+ optional SAM decomposed rel_h + rel_w bias!):
+//   Input S_f32 [num_rows, HW] in FP32 (already scaled by 1/sqrt(d) by cuBLAS alpha!)
+//   Output P_bf16 [num_rows, HW] in BF16 = exp(S + rel - row_max) / sum(exp(...)).
+// Matches PyTorch F.scaled_dot_product_attention FP32 softmax stability (eliminates 7-bit BF16 QK^T/exp drift!).
 template <bool HAS_REL>
 __global__ void __launch_bounds__(256)
-l2_rel_softmax_bf16_kernel(__nv_bfloat16* __restrict__ S,
-                           const float* __restrict__ rel_h,
-                           const float* __restrict__ rel_w,
-                           float* __restrict__ inv_sum,
-                           int bh_start, int q_start, int rows_per_bh,
-                           int H, int W) {
+l2_rel_softmax_f32_to_bf16_kernel(const float* __restrict__ S_f32,
+                                  __nv_bfloat16* __restrict__ P_bf16,
+                                  const float* __restrict__ rel_h,
+                                  const float* __restrict__ rel_w,
+                                  int bh_start, int q_start, int rows_per_bh,
+                                  int H, int W) {
     const int row = blockIdx.x;
     const int bh = bh_start + (row / rows_per_bh);
     const int gq = q_start + (row % rows_per_bh);
     const int HW = H * W;
-    __nv_bfloat16* srow = S + (size_t)row * HW;
+    const float* srow = S_f32 + (size_t)row * HW;
+    __nv_bfloat16* prow = P_bf16 + (size_t)row * HW;
 
     __shared__ float sh_rh[128];
     __shared__ float sh_rw[128];
@@ -1460,30 +1462,27 @@ l2_rel_softmax_bf16_kernel(__nv_bfloat16* __restrict__ S,
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    const bool fast_w128 = (HAS_REL && W == 128 && (HW & 7) == 0);
+    const bool fast_w128 = (HAS_REL && W == 128 && (HW & 3) == 0);
 
-    // Pass 1: row_max
+    // Pass 1: exact FP32 row_max
     float lmax = -FLT_MAX;
     if (fast_w128) {
-        const int HW8 = HW >> 3;
-        const uint4* s8 = reinterpret_cast<const uint4*>(srow);
-        for (int k8 = threadIdx.x; k8 < HW8; k8 += 256) {
-            int k = k8 << 3;
+        const int HW4 = HW >> 2;
+        const float4* s4 = reinterpret_cast<const float4*>(srow);
+        for (int k4 = threadIdx.x; k4 < HW4; k4 += 256) {
+            int k = k4 << 2;
             int kh = k >> 7;
             int kw = k & 127;
             float rh = sh_rh[kh];
-            uint4 u = s8[k8];
-            const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&u);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 f = __bfloat1622float2(p[j]);
-                lmax = fmaxf(lmax, f.x + rh + sh_rw[kw + 2 * j + 0]);
-                lmax = fmaxf(lmax, f.y + rh + sh_rw[kw + 2 * j + 1]);
-            }
+            float4 v = s4[k4];
+            lmax = fmaxf(lmax, v.x + rh + sh_rw[kw + 0]);
+            lmax = fmaxf(lmax, v.y + rh + sh_rw[kw + 1]);
+            lmax = fmaxf(lmax, v.z + rh + sh_rw[kw + 2]);
+            lmax = fmaxf(lmax, v.w + rh + sh_rw[kw + 3]);
         }
     } else {
         for (int k = threadIdx.x; k < HW; k += 256) {
-            float v = bf2f(srow[k]);
+            float v = srow[k];
             if constexpr (HAS_REL) v += sh_rh[k / W] + sh_rw[k % W];
             lmax = fmaxf(lmax, v);
         }
@@ -1499,36 +1498,27 @@ l2_rel_softmax_bf16_kernel(__nv_bfloat16* __restrict__ S,
     __syncthreads();
     const float rmax = sm[0];
 
-    // Pass 2: exp(s - rmax) -> BF16 in-place + row_sum
+    // Pass 2: exact FP32 row_sum = sum(exp(v - rmax))
     float lsum = 0.0f;
     if (fast_w128) {
-        const int HW8 = HW >> 3;
-        uint4* s8 = reinterpret_cast<uint4*>(srow);
-        for (int k8 = threadIdx.x; k8 < HW8; k8 += 256) {
-            int k = k8 << 3;
+        const int HW4 = HW >> 2;
+        const float4* s4 = reinterpret_cast<const float4*>(srow);
+        for (int k4 = threadIdx.x; k4 < HW4; k4 += 256) {
+            int k = k4 << 2;
             int kh = k >> 7;
             int kw = k & 127;
             float rh = sh_rh[kh];
-            uint4 u = s8[k8];
-            const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&u);
-            __nv_bfloat162 out2[4];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 f = __bfloat1622float2(p[j]);
-                float e0 = expf((f.x + rh + sh_rw[kw + 2 * j + 0]) - rmax);
-                float e1 = expf((f.y + rh + sh_rw[kw + 2 * j + 1]) - rmax);
-                lsum += e0 + e1;
-                out2[j] = __floats2bfloat162_rn(e0, e1);
-            }
-            s8[k8] = *reinterpret_cast<const uint4*>(out2);
+            float4 v = s4[k4];
+            lsum += expf((v.x + rh + sh_rw[kw + 0]) - rmax);
+            lsum += expf((v.y + rh + sh_rw[kw + 1]) - rmax);
+            lsum += expf((v.z + rh + sh_rw[kw + 2]) - rmax);
+            lsum += expf((v.w + rh + sh_rw[kw + 3]) - rmax);
         }
     } else {
         for (int k = threadIdx.x; k < HW; k += 256) {
-            float v = bf2f(srow[k]);
+            float v = srow[k];
             if constexpr (HAS_REL) v += sh_rh[k / W] + sh_rw[k % W];
-            float e = expf(v - rmax);
-            lsum += e;
-            srow[k] = f2bf(e);
+            lsum += expf(v - rmax);
         }
     }
     lsum = warp_sum(lsum);
@@ -1537,11 +1527,39 @@ l2_rel_softmax_bf16_kernel(__nv_bfloat16* __restrict__ S,
     if (warp == 0) {
         float t = (lane < 8) ? sm[lane] : 0.0f;
         t = warp_sum(t);
-        if (lane == 0) inv_sum[row] = (t > 0.0f) ? (1.0f / t) : 0.0f;
+        if (lane == 0) sm[0] = (t > 0.0f) ? (1.0f / t) : 0.0f;
+    }
+    __syncthreads();
+    const float inv = sm[0];
+
+    // Pass 3: write normalized P = exp(v - rmax) * inv to BF16
+    if (fast_w128) {
+        const int HW4 = HW >> 2;
+        const float4* s4 = reinterpret_cast<const float4*>(srow);
+        uint2* p4 = reinterpret_cast<uint2*>(prow);
+        for (int k4 = threadIdx.x; k4 < HW4; k4 += 256) {
+            int k = k4 << 2;
+            int kh = k >> 7;
+            int kw = k & 127;
+            float rh = sh_rh[kh];
+            float4 v = s4[k4];
+            __nv_bfloat162 out2[2];
+            out2[0] = __floats2bfloat162_rn(expf((v.x + rh + sh_rw[kw + 0]) - rmax) * inv,
+                                            expf((v.y + rh + sh_rw[kw + 1]) - rmax) * inv);
+            out2[1] = __floats2bfloat162_rn(expf((v.z + rh + sh_rw[kw + 2]) - rmax) * inv,
+                                            expf((v.w + rh + sh_rw[kw + 3]) - rmax) * inv);
+            p4[k4] = *reinterpret_cast<const uint2*>(out2);
+        }
+    } else {
+        for (int k = threadIdx.x; k < HW; k += 256) {
+            float v = srow[k];
+            if constexpr (HAS_REL) v += sh_rh[k / W] + sh_rw[k % W];
+            prow[k] = f2bf(expf(v - rmax) * inv);
+        }
     }
 }
 
-// Fused normalize by inv_sum[row] + transpose [nbh, rows_per_bh, 64] -> out [B, HW, num_heads * 64]
+// Fused normalize by inv_sum[row] (optional if nullptr) + transpose [nbh, rows_per_bh, 64] -> out [B, HW, num_heads * 64]
 __global__ void attn_norm_pack_d64_kernel(const __nv_bfloat16* __restrict__ o_t,
                                           const float* __restrict__ inv_sum,
                                           __nv_bfloat16* __restrict__ out,
@@ -1554,7 +1572,7 @@ __global__ void attn_norm_pack_d64_kernel(const __nv_bfloat16* __restrict__ o_t,
     const int b = bh / num_heads;
     const int head = bh % num_heads;
     const int D_tot = num_heads * 64;
-    const float inv = inv_sum[row];
+    const float inv = inv_sum ? inv_sum[row] : 1.0f;
     const float v = bf2f(o_t[(size_t)row * 64 + d]) * inv;
     out[((size_t)b * HW + gq) * D_tot + head * 64 + d] = f2bf(v);
 }
@@ -2108,8 +2126,9 @@ void sam_rel_flash_attn_bf16(cublasHandle_t cublas,
                              float* rel_h_buf,
                              float* rel_w_buf,
                              __nv_bfloat16* qkv_t_scratch,
+                             float* s_f32_scratch,
                              __nv_bfloat16* s_tile_scratch,
-                             float* inv_sum_scratch,
+                             float* /*inv_sum_scratch*/,
                              __nv_bfloat16* out,
                              int B, int H, int W,
                              int num_heads, int head_dim,
@@ -2135,25 +2154,22 @@ void sam_rel_flash_attn_bf16(cublasHandle_t cublas,
     const float one = 1.0f, zero = 0.0f;
 
     if (HW <= 256) {
-        // Window blocks (14x14 = 196, BH = 1200): process 128 heads per L2-resident StridedBatched GEMM!
-        const int batch_h = 128;
+        // Window blocks (14x14 = 196, BH = 1200): 64 heads per FP32-score L2-resident StridedBatched GEMM!
+        const int batch_h = 64;
         for (int bh0 = 0; bh0 < BH; bh0 += batch_h) {
             int nb = std::min(batch_h, BH - bh0);
             const __nv_bfloat16* Qb = Q_t + (size_t)bh0 * HW * head_dim;
             const __nv_bfloat16* Kb = K_t + (size_t)bh0 * HW * head_dim;
             const __nv_bfloat16* Vb = V_t + (size_t)bh0 * HW * head_dim;
-            // S[nb, HW, HW] = scale * Q @ K^T
             cublasGemmStridedBatchedEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                                        HW, HW, head_dim, &scale,
                                        Kb, CUDA_R_16BF, head_dim, (long long)HW * head_dim,
                                        Qb, CUDA_R_16BF, head_dim, (long long)HW * head_dim,
                                        &zero,
-                                       s_tile_scratch, CUDA_R_16BF, HW, (long long)HW * HW,
+                                       s_f32_scratch, CUDA_R_32F, HW, (long long)HW * HW,
                                        nb, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-            // L2-resident 2-pass softmax with rel_h + rel_w
-            l2_rel_softmax_bf16_kernel<true><<<nb * HW, 256, 0, stream>>>(
-                s_tile_scratch, rel_h_buf, rel_w_buf, inv_sum_scratch, bh0, 0, HW, H, W);
-            // O_t[nb, HW, 64] = P @ V (overwrite Qb in-place since Q is no longer needed!)
+            l2_rel_softmax_f32_to_bf16_kernel<true><<<nb * HW, 256, 0, stream>>>(
+                s_f32_scratch, s_tile_scratch, rel_h_buf, rel_w_buf, bh0, 0, HW, H, W);
             __nv_bfloat16* Ob = Q_t + (size_t)bh0 * HW * head_dim;
             cublasGemmStridedBatchedEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                                        head_dim, HW, HW, &one,
@@ -2163,28 +2179,26 @@ void sam_rel_flash_attn_bf16(cublasHandle_t cublas,
                                        Ob, CUDA_R_16BF, head_dim, (long long)HW * head_dim,
                                        nb, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
             attn_norm_pack_d64_kernel<<<nb * HW, 64, 0, stream>>>(
-                Ob, inv_sum_scratch, out, bh0, 0, HW, HW, num_heads);
+                Ob, nullptr, out, bh0, 0, HW, HW, num_heads);
         }
     } else {
-        // Global blocks (128x128 = 16384, BH = 12): tile Q in Q_blk = 512 rows -> S is 16 MB (100% inside L4's 48 MB L2!)
-        const int Q_blk = 512;
+        // Global blocks (128x128 = 16384, BH = 12): tile Q in Q_blk = 256 rows -> S_f32 is 16 MB (L2-resident!)
+        const int Q_blk = 256;
         for (int bh = 0; bh < BH; ++bh) {
             const __nv_bfloat16* Qh = Q_t + (size_t)bh * HW * head_dim;
             const __nv_bfloat16* Kh = K_t + (size_t)bh * HW * head_dim;
             const __nv_bfloat16* Vh = V_t + (size_t)bh * HW * head_dim;
             for (int q0 = 0; q0 < HW; q0 += Q_blk) {
                 int nr = std::min(Q_blk, HW - q0);
-                // S[nr, HW] = scale * Q[q0..q0+nr] @ K^T
                 cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                              HW, nr, head_dim, &scale,
                              Kh, CUDA_R_16BF, head_dim,
                              Qh + (size_t)q0 * head_dim, CUDA_R_16BF, head_dim,
                              &zero,
-                             s_tile_scratch, CUDA_R_16BF, HW,
+                             s_f32_scratch, CUDA_R_32F, HW,
                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                l2_rel_softmax_bf16_kernel<true><<<nr, 256, 0, stream>>>(
-                    s_tile_scratch, rel_h_buf, rel_w_buf, inv_sum_scratch, bh, q0, nr, H, W);
-                // O[nr, 64] = P @ V (write over Q[q0..q0+nr] in-place)
+                l2_rel_softmax_f32_to_bf16_kernel<true><<<nr, 256, 0, stream>>>(
+                    s_f32_scratch, s_tile_scratch, rel_h_buf, rel_w_buf, bh, q0, nr, H, W);
                 __nv_bfloat16* Oh = Q_t + ((size_t)bh * HW + q0) * head_dim;
                 cublasGemmEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N,
                              head_dim, nr, HW, &one,
@@ -2194,7 +2208,7 @@ void sam_rel_flash_attn_bf16(cublasHandle_t cublas,
                              Oh, CUDA_R_16BF, head_dim,
                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                 attn_norm_pack_d64_kernel<<<nr, 64, 0, stream>>>(
-                    Oh, inv_sum_scratch, out, bh, q0, nr, HW, num_heads);
+                    Oh, nullptr, out, bh, q0, nr, HW, num_heads);
             }
         }
     }
@@ -2203,8 +2217,9 @@ void sam_rel_flash_attn_bf16(cublasHandle_t cublas,
 void clip_flash_attn_bf16(cublasHandle_t cublas,
                           const __nv_bfloat16* qkv,
                           __nv_bfloat16* qkv_t_scratch,
+                          float* s_f32_scratch,
                           __nv_bfloat16* s_tile_scratch,
-                          float* inv_sum_scratch,
+                          float* /*inv_sum_scratch*/,
                           __nv_bfloat16* out,
                           int S, int num_heads, int head_dim, cudaStream_t stream) {
     const size_t plane = (size_t)num_heads * S * head_dim;
@@ -2219,28 +2234,33 @@ void clip_flash_attn_bf16(cublasHandle_t cublas,
     const float scale = 1.0f / std::sqrt((float)head_dim);
     const float one = 1.0f, zero = 0.0f;
 
-    // All 16 CLIP heads (16 * 1025 * 1025 * 2B = 33.6 MB) fit in L4's 48 MB L2 -> ONE StridedBatched GEMM!
-    cublasGemmStridedBatchedEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
-                               S, S, head_dim, &scale,
-                               K_t, CUDA_R_16BF, head_dim, (long long)S * head_dim,
-                               Q_t, CUDA_R_16BF, head_dim, (long long)S * head_dim,
-                               &zero,
-                               s_tile_scratch, CUDA_R_16BF, S, (long long)S * S,
-                               num_heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-
-    l2_rel_softmax_bf16_kernel<false><<<num_heads * S, 256, 0, stream>>>(
-        s_tile_scratch, nullptr, nullptr, inv_sum_scratch, 0, 0, S, 1, S);
-
-    cublasGemmStridedBatchedEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N,
-                               head_dim, S, S, &one,
-                               V_t, CUDA_R_16BF, head_dim, (long long)S * head_dim,
-                               s_tile_scratch, CUDA_R_16BF, S, (long long)S * S,
-                               &zero,
-                               Q_t, CUDA_R_16BF, head_dim, (long long)S * head_dim,
-                               num_heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-
-    attn_norm_pack_d64_kernel<<<num_heads * S, 64, 0, stream>>>(
-        Q_t, inv_sum_scratch, out, 0, 0, S, S, num_heads);
+    // Chunk 8 CLIP heads at a time: 8 * 1025 * 1025 * 4B = 33.6 MB FP32 (fits in L4's 48 MB L2!), exact FP32 softmax!
+    const int head_blk = 8;
+    for (int h0 = 0; h0 < num_heads; h0 += head_blk) {
+        int nh = std::min(head_blk, num_heads - h0);
+        const __nv_bfloat16* Qh = Q_t + (size_t)h0 * S * head_dim;
+        const __nv_bfloat16* Kh = K_t + (size_t)h0 * S * head_dim;
+        const __nv_bfloat16* Vh = V_t + (size_t)h0 * S * head_dim;
+        __nv_bfloat16* Oh = Q_t + (size_t)h0 * S * head_dim;
+        cublasGemmStridedBatchedEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                                   S, S, head_dim, &scale,
+                                   Kh, CUDA_R_16BF, head_dim, (long long)S * head_dim,
+                                   Qh, CUDA_R_16BF, head_dim, (long long)S * head_dim,
+                                   &zero,
+                                   s_f32_scratch, CUDA_R_32F, S, (long long)S * S,
+                                   nh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        l2_rel_softmax_f32_to_bf16_kernel<false><<<nh * S, 256, 0, stream>>>(
+            s_f32_scratch, s_tile_scratch, nullptr, nullptr, h0, 0, S, 1, S);
+        cublasGemmStridedBatchedEx(cublas, CUBLAS_OP_N, CUBLAS_OP_N,
+                                   head_dim, S, S, &one,
+                                   Vh, CUDA_R_16BF, head_dim, (long long)S * head_dim,
+                                   s_tile_scratch, CUDA_R_16BF, S, (long long)S * S,
+                                   &zero,
+                                   Oh, CUDA_R_16BF, head_dim, (long long)S * head_dim,
+                                   nh, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        attn_norm_pack_d64_kernel<<<nh * S, 64, 0, stream>>>(
+            Oh, nullptr, out, h0, 0, S, S, num_heads);
+    }
 }
 
 void hwc_to_chw_bf16(const __nv_bfloat16* in, __nv_bfloat16* out, int H, int W, int C, cudaStream_t stream) {

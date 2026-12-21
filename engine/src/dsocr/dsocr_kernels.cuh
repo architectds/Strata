@@ -238,8 +238,8 @@ void sam_window_unpartition_bf16(const __nv_bfloat16* in_win,
 
 // L2-Resident Tiled cuBLAS Tensor-Core SAM Attention with decomposed rel_h + rel_w (~140 ms for 4 global 16384x16384 blocks!)
 //   qkv_t_scratch: [3 * B * num_heads * H * W * head_dim] BF16 (~75 MB)
-//   s_tile_scratch: [max(512 * 16384, 128 * 196 * 196)] BF16 (~16 MB, fits in L4's 48 MB L2 cache!)
-//   inv_sum_scratch: [max(512, 128 * 196)] FP32
+//   s_f32_scratch: [max(256 * 16384, 64 * 196 * 196)] FP32 (~16 MB, exact FP32 Q@K^T & softmax!)
+//   s_tile_scratch: same element count in BF16 (normalized P = softmax(S))
 void sam_rel_flash_attn_bf16(cublasHandle_t cublas,
                              const __nv_bfloat16* qkv,
                              const __nv_bfloat16* rel_pos_h,
@@ -247,6 +247,7 @@ void sam_rel_flash_attn_bf16(cublasHandle_t cublas,
                              float* rel_h_buf,
                              float* rel_w_buf,
                              __nv_bfloat16* qkv_t_scratch,
+                             float* s_f32_scratch,
                              __nv_bfloat16* s_tile_scratch,
                              float* inv_sum_scratch,
                              __nv_bfloat16* out,
@@ -254,10 +255,11 @@ void sam_rel_flash_attn_bf16(cublasHandle_t cublas,
                              int num_heads, int head_dim,
                              cudaStream_t stream);
 
-// L2-Resident cuBLAS StridedBatched CLIP bidirectional Attention (~7 ms for all 24 layers!)
+// L2-Resident cuBLAS StridedBatched CLIP bidirectional Attention with exact FP32 Q@K^T + FP32 normalized softmax!
 void clip_flash_attn_bf16(cublasHandle_t cublas,
                           const __nv_bfloat16* qkv,
                           __nv_bfloat16* qkv_t_scratch,
+                          float* s_f32_scratch,
                           __nv_bfloat16* s_tile_scratch,
                           float* inv_sum_scratch,
                           __nv_bfloat16* out,
