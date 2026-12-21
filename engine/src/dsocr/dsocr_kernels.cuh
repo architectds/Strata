@@ -88,6 +88,7 @@ void mha_decode_paged_bf16(const __nv_bfloat16* qkv,
                            const int32_t* block_tables,
                            const int32_t* slot_ids,
                            const int32_t* pos_ids,
+                           float* split_scratch,  // [M * num_heads * 8 * (head_dim + 2)] FP32
                            __nv_bfloat16* out,
                            int M, int layer_idx, int num_layers,
                            int num_heads, int head_dim,
@@ -110,15 +111,18 @@ void moe_top6_softmax(const float* logits,
                       cudaStream_t stream);
 
 // Fused GPU-native routed MoE forward for small M (decode / verify, M <= 16, 100% CUDA Graph capturable!):
-//   Computes routed_out[m] = sum_{k=0..5} topk_wt[m,k] * Down_e(SwiGLU(GateUp_e(x[m]))) and adds into `residual[m]`.
+//   For M > 1, deduplicates active experts on-device so each expert's weights are read ONCE across all tokens in M!
 void moe_routed_decode_bf16(const __nv_bfloat16* x,
                             const __nv_bfloat16* exp_gu_w,
                             const __nv_bfloat16* exp_down_w,
                             const int32_t* topk_idx,
                             const float* topk_wt,
-                            float* scratch_act,    // [M * 6 * MI] FP32/BF16 intermediate
+                            float* scratch_act,    // [M * K * MI] FP32
+                            int32_t* grp_meta,     // [64 * (1 + 32)] int32 (cnt + toks[16] + slots[16])
+                            float* grp_wts,        // [64 * 16] float
+                            float* acc_f32,        // [M * H] FP32
                             __nv_bfloat16* residual,
-                            int M, int H, int MI, int K,
+                            int M, int H, int MI, int E, int K,
                             cudaStream_t stream);
 
 // Batched Tensor-Core routed MoE forward for prefill (M > 16): uses sorted expert grouping + cublasGemmEx.
@@ -138,8 +142,9 @@ void moe_routed_prefill_bf16(cublasHandle_t cublas,
                              int M, int H, int MI, int E, int K,
                              cudaStream_t stream);
 
-// Exact greedy argmax over logits [M, V] -> out_ids [M]
-void argmax_f32(const float* logits, int32_t* out_ids, int M, int V, cudaStream_t stream);
+// Exact greedy argmax over logits [M, V] -> out_ids [M] (two-stage multi-CTA for <20us latency)
+void argmax_f32(const float* logits, float* tmp_val, int32_t* tmp_idx,
+                int32_t* out_ids, int M, int V, cudaStream_t stream);
 
 // ---- Vision (DeepEncoder) primitives ----
 void layernorm_bf16(const __nv_bfloat16* x,

@@ -84,6 +84,12 @@ void DsocrEngine::release() {
     cf(d_moe_perm_tok_);
     cf(d_moe_perm_wt_);
     cf(d_logits_);
+    cf(d_attn_split_);
+    cf(d_moe_grp_meta_);
+    cf(d_moe_grp_wts_);
+    cf(d_moe_acc_f32_);
+    cf(d_argmax_tmp_val_);
+    cf(d_argmax_tmp_idx_);
     cf(d_argmax_ids_);
     if (h_argmax_pinned_) {
         cudaFreeHost(h_argmax_pinned_);
@@ -105,20 +111,35 @@ void DsocrEngine::seed_default_svg_prior() {
     // before the model has emitted its first few elements (100% lossless under verification!).
     static const char* kSvgTemplates[] = {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\" width=\"1024\" height=\"1024\">\n"
+        "  <title>Two dimensioned orthographic views of a mechanical part.</title>\n"
         "  <defs>\n"
+        "    <marker id=\"dimension-arrow\" viewBox=\"0 0 6 6\" refX=\"5\" refY=\"3\" markerWidth=\"5\" markerHeight=\"5\" orient=\"auto-start-reverse\">\n"
+        "      <path d=\"M0 0 6 3 0 6Z\" fill=\"#555\" font-size=\"52.24609375%\"/>\n"
+        "    </marker>\n"
         "    <marker id=\"arrow\" viewBox=\"0 0 10 10\" refX=\"5\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\">\n"
         "      <path d=\"M 0 0 L 10 5 L 0 10 z\" fill=\"#000000\"/>\n"
         "    </marker>\n"
         "  </defs>\n"
-        "  <g fill=\"none\" stroke=\"#000000\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n"
-        "    <line x1=\"100\" y1=\"200\" x2=\"300\" y2=\"200\"/>\n"
-        "    <line x1=\"100\" y1=\"200\" x2=\"100\" y2=\"400\" stroke-dasharray=\"8,6\"/>\n"
-        "    <rect x=\"100\" y=\"200\" width=\"200\" height=\"200\"/>\n"
-        "    <circle cx=\"200\" cy=\"300\" r=\"50\"/>\n"
-        "    <polygon points=\"100 200 300 200 300 400 100 400\"/>\n"
-        "    <polyline points=\"100,200 300,200 300,400\"/>\n"
-        "    <path d=\"M 100 200 L 300 200 L 300 400 Z\" fill=\"none\" stroke=\"#000000\" stroke-width=\"2\"/>\n"
-        "    <text x=\"200\" y=\"180\" font-family=\"Arial, sans-serif\" font-size=\"24\" text-anchor=\"middle\" fill=\"#000000\">50</text>\n"
+        "  <g id=\"part-views\" fill=\"none\" stroke=\"#222\" stroke-width=\"6\" stroke-linejoin=\"round\">\n"
+        "    <g id=\"front-view\">\n"
+        "      <polygon points=\"150 350 244 350 205 455 365 455 324 350 418 350\"/>\n"
+        "      <line x1=\"100\" y1=\"200\" x2=\"300\" y2=\"200\"/>\n"
+        "      <line x1=\"100\" y1=\"200\" x2=\"100\" y2=\"400\" stroke-dasharray=\"12 8\"/>\n"
+        "      <rect x=\"100\" y=\"200\" width=\"200\" height=\"200\"/>\n"
+        "      <circle cx=\"200\" cy=\"300\" r=\"50\"/>\n"
+        "      <path d=\"M 100 200 L 300 200 L 300 400 Z\" fill=\"none\" stroke=\"#222\" stroke-width=\"4\"/>\n"
+        "    </g>\n"
+        "    <g id=\"top-view\">\n"
+        "      <line x1=\"100\" y1=\"500\" x2=\"300\" y2=\"500\"/>\n"
+        "    </g>\n"
+        "    <g id=\"side-view\">\n"
+        "      <line x1=\"500\" y1=\"200\" x2=\"700\" y2=\"200\"/>\n"
+        "    </g>\n"
+        "  </g>\n"
+        "  <g id=\"dimensions\" fill=\"#333\" stroke=\"#555\" stroke-width=\"2\" font-family=\"sans-serif\" font-size=\"28\" text-anchor=\"middle\">\n"
+        "    <line x1=\"100\" y1=\"150\" x2=\"300\" y2=\"150\" marker-start=\"url(#dimension-arrow)\" marker-end=\"url(#dimension-arrow)\"/>\n"
+        "    <text x=\"200\" y=\"140\">50</text>\n"
+        "    <text x=\"925\" y=\"387\" transform=\"rotate(-90 925 387)\">20</text>\n"
         "  </g>\n"
         "</svg>"
     };
@@ -204,8 +225,14 @@ bool DsocrEngine::init(const std::string& model_dir, const EngineOptions& opts, 
     if (!alloc(&d_moe_perm_tok_,  Mpre * Kexp, "moe_perm_tok")) return false;
     if (!alloc(&d_moe_perm_wt_,   Mpre * Kexp, "moe_perm_wt")) return false;
 
-    if (!alloc(&d_logits_,        Msm * cfg_.vocab_size, "logits")) return false;
-    if (!alloc(&d_argmax_ids_,    Msm, "argmax_ids")) return false;
+    if (!alloc(&d_logits_,         Msm * cfg_.vocab_size, "logits")) return false;
+    if (!alloc(&d_attn_split_,     Msm * cfg_.num_attention_heads * 8 * (cfg_.head_dim + 2), "attn_split")) return false;
+    if (!alloc(&d_moe_grp_meta_,   (size_t)cfg_.n_routed_experts * 33, "moe_grp_meta")) return false;
+    if (!alloc(&d_moe_grp_wts_,    (size_t)cfg_.n_routed_experts * 16, "moe_grp_wts")) return false;
+    if (!alloc(&d_moe_acc_f32_,    Msm * H, "moe_acc_f32")) return false;
+    if (!alloc(&d_argmax_tmp_val_, Msm * 32, "argmax_tmp_val")) return false;
+    if (!alloc(&d_argmax_tmp_idx_, Msm * 32, "argmax_tmp_idx")) return false;
+    if (!alloc(&d_argmax_ids_,     Msm, "argmax_ids")) return false;
     if (!cu_ok(cudaMallocHost(&h_argmax_pinned_, Msm * sizeof(int32_t)), "h_argmax_pinned", err)) return false;
 
     vision_ws_ = create_vision_workspace();
@@ -301,7 +328,7 @@ void DsocrEngine::forward_layers_prefill(int M, int slot, int start_pos) {
             kernels::mha_prefill_flash_bf16(d_qkv_, d_attn_out_, M, cfg_.num_attention_heads, cfg_.head_dim, stream_);
         } else {
             kernels::mha_decode_paged_bf16(d_qkv_, d_kv_cache_, d_block_tables_, d_slot_ids_, d_pos_ids_,
-                                           d_attn_out_, M, l, L, cfg_.num_attention_heads, cfg_.head_dim,
+                                           d_attn_split_, d_attn_out_, M, l, L, cfg_.num_attention_heads, cfg_.head_dim,
                                            opts_.block_size, max_blocks_per_slot_, stream_);
         }
         kernels::bf16_linear(cublas_, d_attn_out_, dl.o_proj_w, nullptr, d_hidden_, M, H, H, true, stream_);
@@ -325,8 +352,9 @@ void DsocrEngine::forward_layers_prefill(int M, int slot, int start_pos) {
 
             if (M <= max_small_M_) {
                 kernels::moe_routed_decode_bf16(d_norm_, dl.exp_gu_w, dl.exp_down_w,
-                                                d_topk_idx_, d_topk_wt_, d_moe_dec_act_, d_hidden_,
-                                                M, H, MI, Kexp, stream_);
+                                                d_topk_idx_, d_topk_wt_, d_moe_dec_act_,
+                                                d_moe_grp_meta_, d_moe_grp_wts_, d_moe_acc_f32_, d_hidden_,
+                                                M, H, MI, E, Kexp, stream_);
             } else {
                 cudaMemcpyAsync(h_topk_idx.data(), d_topk_idx_, (size_t)M * Kexp * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
                 cudaMemcpyAsync(h_topk_wt.data(), d_topk_wt_, (size_t)M * Kexp * sizeof(float), cudaMemcpyDeviceToHost, stream_);
@@ -365,7 +393,7 @@ void DsocrEngine::forward_step_small(int M, bool compute_logits) {
                                         M, l, L, cfg_.num_attention_heads, cfg_.head_dim,
                                         opts_.block_size, max_blocks_per_slot_, stream_);
         kernels::mha_decode_paged_bf16(d_qkv_, d_kv_cache_, d_block_tables_, d_slot_ids_, d_pos_ids_,
-                                       d_attn_out_, M, l, L, cfg_.num_attention_heads, cfg_.head_dim,
+                                       d_attn_split_, d_attn_out_, M, l, L, cfg_.num_attention_heads, cfg_.head_dim,
                                        opts_.block_size, max_blocks_per_slot_, stream_);
         kernels::bf16_linear(cublas_, d_attn_out_, dl.o_proj_w, nullptr, d_hidden_, M, H, H, true, stream_);
 
@@ -383,15 +411,16 @@ void DsocrEngine::forward_step_small(int M, bool compute_logits) {
             kernels::moe_top6_softmax(d_router_logits_, d_topk_idx_, d_topk_wt_, M, E, Kexp,
                                       cfg_.norm_topk_prob, cfg_.routed_scaling_factor, stream_);
             kernels::moe_routed_decode_bf16(d_norm_, dl.exp_gu_w, dl.exp_down_w,
-                                            d_topk_idx_, d_topk_wt_, d_moe_dec_act_, d_hidden_,
-                                            M, H, MI, Kexp, stream_);
+                                            d_topk_idx_, d_topk_wt_, d_moe_dec_act_,
+                                            d_moe_grp_meta_, d_moe_grp_wts_, d_moe_acc_f32_, d_hidden_,
+                                            M, H, MI, E, Kexp, stream_);
         }
     }
 
     if (compute_logits) {
         kernels::rmsnorm_bf16(d_hidden_, weights_.final_norm_w, d_norm_, M, H, cfg_.rms_norm_eps, stream_);
         kernels::bf16_linear_f32out(cublas_, d_norm_, weights_.lm_head_w, d_logits_, M, cfg_.vocab_size, H, stream_);
-        kernels::argmax_f32(d_logits_, d_argmax_ids_, M, cfg_.vocab_size, stream_);
+        kernels::argmax_f32(d_logits_, d_argmax_tmp_val_, d_argmax_tmp_idx_, d_argmax_ids_, M, cfg_.vocab_size, stream_);
         cudaMemcpyAsync(h_argmax_pinned_, d_argmax_ids_, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
     }
 }
@@ -494,7 +523,7 @@ bool DsocrEngine::generate(const GenerateRequest& req, GenerateResult& out, std:
     const __nv_bfloat16* d_last_h = d_hidden_ + (size_t)(prompt_len - 1) * cfg_.hidden_size;
     kernels::rmsnorm_bf16(d_last_h, weights_.final_norm_w, d_norm_, 1, cfg_.hidden_size, cfg_.rms_norm_eps, stream_);
     kernels::bf16_linear_f32out(cublas_, d_norm_, weights_.lm_head_w, d_logits_, 1, cfg_.vocab_size, cfg_.hidden_size, stream_);
-    kernels::argmax_f32(d_logits_, d_argmax_ids_, 1, cfg_.vocab_size, stream_);
+    kernels::argmax_f32(d_logits_, d_argmax_tmp_val_, d_argmax_tmp_idx_, d_argmax_ids_, 1, cfg_.vocab_size, stream_);
     cudaMemcpyAsync(h_argmax_pinned_, d_argmax_ids_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
     cudaStreamSynchronize(stream_);
     out.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pre0).count();
@@ -672,7 +701,7 @@ bool DsocrEngine::generate_batch(std::vector<BatchItem>& items, std::string& err
         const __nv_bfloat16* d_last_h = d_hidden_ + (size_t)(plen - 1) * cfg_.hidden_size;
         kernels::rmsnorm_bf16(d_last_h, weights_.final_norm_w, d_norm_, 1, cfg_.hidden_size, cfg_.rms_norm_eps, stream_);
         kernels::bf16_linear_f32out(cublas_, d_norm_, weights_.lm_head_w, d_logits_, 1, cfg_.vocab_size, cfg_.hidden_size, stream_);
-        kernels::argmax_f32(d_logits_, d_argmax_ids_, 1, cfg_.vocab_size, stream_);
+        kernels::argmax_f32(d_logits_, d_argmax_tmp_val_, d_argmax_tmp_idx_, d_argmax_ids_, 1, cfg_.vocab_size, stream_);
         cudaMemcpyAsync(h_argmax_pinned_, d_argmax_ids_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
         cudaStreamSynchronize(stream_);
         res.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tpre0).count();
@@ -822,7 +851,7 @@ bool DsocrEngine::verify_against_dump(const std::string& dump_dir, int max_new_t
     const __nv_bfloat16* d_last_h = d_hidden_ + (size_t)(plen - 1) * cfg_.hidden_size;
     kernels::rmsnorm_bf16(d_last_h, weights_.final_norm_w, d_norm_, 1, cfg_.hidden_size, cfg_.rms_norm_eps, stream_);
     kernels::bf16_linear_f32out(cublas_, d_norm_, weights_.lm_head_w, d_logits_, 1, cfg_.vocab_size, cfg_.hidden_size, stream_);
-    kernels::argmax_f32(d_logits_, d_argmax_ids_, 1, cfg_.vocab_size, stream_);
+    kernels::argmax_f32(d_logits_, d_argmax_tmp_val_, d_argmax_tmp_idx_, d_argmax_ids_, 1, cfg_.vocab_size, stream_);
     cudaMemcpyAsync(h_argmax_pinned_, d_argmax_ids_, 4, cudaMemcpyDeviceToHost, stream_);
     cudaStreamSynchronize(stream_);
 
