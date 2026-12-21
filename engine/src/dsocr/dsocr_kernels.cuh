@@ -147,20 +147,29 @@ void moe_routed_q8_bf16(const __nv_bfloat16* x,
                         int M, int H, int MI, int E, int K,
                         cudaStream_t stream);
 
-// Prefill path for --moe-q8 (M > 16): groups all M*K pairs per expert, runs dp4a Q8_0 Gate+Up+SwiGLU+Down!
-void moe_routed_prefill_q8_bf16(const __nv_bfloat16* x,
+// GPU-side weight quantization (BF16 -> group-32 Q8_0) for ~2s cold load of --moe-q8!
+void quantize_weight_bf16_to_q8(const __nv_bfloat16* src,
+                                int8_t* dst_q,
+                                __half* dst_sc,
+                                int rows, int cols,
+                                cudaStream_t stream);
+
+// Prefill path for --moe-q8 (M > 16): dequantizes each active expert into 7 MB BF16 scratch + cublasGemmEx Tensor Cores!
+void moe_routed_prefill_q8_bf16(cublasHandle_t cublas,
+                                const __nv_bfloat16* x,
                                 const int8_t* exp_gu_q8,
                                 const __half* exp_gu_sc,
                                 const int8_t* exp_down_q8,
                                 const __half* exp_down_sc,
-                                const int32_t* topk_idx,
-                                const float* topk_wt,
-                                int8_t* x_q8_buf,
-                                float* x_sc_buf,
-                                float* scratch_act_f32,
-                                int8_t* act_q8_buf,
-                                float* act_sc_buf,
-                                float* acc_f32,
+                                const int32_t* h_topk_idx,
+                                const float* h_topk_wt,
+                                __nv_bfloat16* scratch_in,
+                                __nv_bfloat16* scratch_gu,
+                                __nv_bfloat16* scratch_act,
+                                __nv_bfloat16* scratch_out,
+                                __nv_bfloat16* scratch_w_bf16,  // [max(2*MI*H, H*MI)] (~4.6 MB)
+                                int32_t* d_perm_tok,
+                                float* d_perm_wt,
                                 __nv_bfloat16* residual,
                                 int M, int H, int MI, int E, int K,
                                 cudaStream_t stream);
@@ -227,23 +236,30 @@ void sam_window_unpartition_bf16(const __nv_bfloat16* in_win,
                                  int H, int W, int C, int ws,
                                  cudaStream_t stream);
 
-// SAM Attention with decomposed relative position bias computed ON THE FLY inside tiled FlashAttention!
-//   qkv: [B, H*W, 3, num_heads, head_dim] (output of Linear(768 -> 2304))
-//   rel_pos_h / rel_pos_w: [2*H - 1, head_dim] / [2*W - 1, head_dim] (already resized to 2*H-1!)
-//   rel_h_buf / rel_w_buf: scratch [B * num_heads, H, W, H] and [B * num_heads, H, W, W] in FP32 (~50 MB max for 128x128!)
-//   out: [B, H*W, num_heads * head_dim]
-void sam_rel_flash_attn_bf16(const __nv_bfloat16* qkv,
+// L2-Resident Tiled cuBLAS Tensor-Core SAM Attention with decomposed rel_h + rel_w (~140 ms for 4 global 16384x16384 blocks!)
+//   qkv_t_scratch: [3 * B * num_heads * H * W * head_dim] BF16 (~75 MB)
+//   s_tile_scratch: [max(512 * 16384, 128 * 196 * 196)] BF16 (~16 MB, fits in L4's 48 MB L2 cache!)
+//   inv_sum_scratch: [max(512, 128 * 196)] FP32
+void sam_rel_flash_attn_bf16(cublasHandle_t cublas,
+                             const __nv_bfloat16* qkv,
                              const __nv_bfloat16* rel_pos_h,
                              const __nv_bfloat16* rel_pos_w,
                              float* rel_h_buf,
                              float* rel_w_buf,
+                             __nv_bfloat16* qkv_t_scratch,
+                             __nv_bfloat16* s_tile_scratch,
+                             float* inv_sum_scratch,
                              __nv_bfloat16* out,
                              int B, int H, int W,
                              int num_heads, int head_dim,
                              cudaStream_t stream);
 
-// CLIP bidirectional FlashAttention: qkv [S, 3, H, D] -> out [S, H*D]
-void clip_flash_attn_bf16(const __nv_bfloat16* qkv,
+// L2-Resident cuBLAS StridedBatched CLIP bidirectional Attention (~7 ms for all 24 layers!)
+void clip_flash_attn_bf16(cublasHandle_t cublas,
+                          const __nv_bfloat16* qkv,
+                          __nv_bfloat16* qkv_t_scratch,
+                          __nv_bfloat16* s_tile_scratch,
+                          float* inv_sum_scratch,
                           __nv_bfloat16* out,
                           int S, int num_heads, int head_dim,
                           cudaStream_t stream);

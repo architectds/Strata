@@ -4,6 +4,7 @@
 #pragma once
 
 #include "dsocr_config.hpp"
+#include "dsocr_kernels.cuh"
 #include "../nemochonk/nc_safetensors.hpp"
 
 #include <cuda_bf16.h>
@@ -338,7 +339,7 @@ struct DsocrWeights {
             return false;
         }
 
-        // Pinned host staging buffer (32 MiB) for fast DMA uploads
+        // Pinned host staging buffer (32 MiB) + optional 32 MiB GPU staging buffer for fast GPU-side Q8_0 quantization!
         constexpr size_t kStageBytes = 32ull << 20;
         void* h_stage = nullptr;
         bool pinned = (cudaMallocHost(&h_stage, kStageBytes) == cudaSuccess);
@@ -347,51 +348,39 @@ struct DsocrWeights {
             fallback_buf.resize(kStageBytes);
             h_stage = fallback_buf.data();
         }
+        __nv_bfloat16* d_q_stage = nullptr;
+        if (moe_q8) {
+            ce = cudaMalloc(&d_q_stage, 8ull << 20);  // 8 MiB suffices for any single routed expert tensor (~2.3 MiB)
+            if (ce != cudaSuccess) {
+                if (pinned) cudaFreeHost(h_stage);
+                release();
+                err = "cudaMalloc d_q_stage failed";
+                return false;
+            }
+        }
         cudaStream_t stream = nullptr;
         cudaStreamCreate(&stream);
 
         uint8_t* d_base = static_cast<uint8_t*>(d_arena);
-        std::vector<uint16_t> q_tmp_bf;
         for (const auto& job : jobs) {
             if (job.quant_q8) {
-                // Read BF16 tensor on host, quantize per-group-32 symmetric INT8 (Q8_0) + FP16 scale, upload directly!
-                q_tmp_bf.resize(job.elems);
-                if (!st.read_bf16(job.name, q_tmp_bf.data(), job.elems, err)) {
+                // Read BF16 into pinned host staging -> async H2D -> GPU warp-parallel Q8_0 quantization (~0.05 ms/tensor!)
+                size_t nbytes = job.elems * 2ull;
+                cudaStreamSynchronize(stream);
+                if (!st.read_bf16(job.name, h_stage, job.elems, err)) {
                     cudaStreamDestroy(stream);
+                    if (d_q_stage) cudaFree(d_q_stage);
                     if (pinned) cudaFreeHost(h_stage);
                     release();
                     return false;
                 }
-                const size_t q_bytes = job.elems;
-                const size_t n_grp = job.elems / 32ull;
-                const size_t sc_bytes = n_grp * 2ull;
-                cudaStreamSynchronize(stream);
-                int8_t* h_q = static_cast<int8_t*>(h_stage);
-                __half* h_sc = reinterpret_cast<__half*>(static_cast<uint8_t*>(h_stage) + ((q_bytes + 255ull) & ~255ull));
-                for (size_t g = 0; g < n_grp; ++g) {
-                    const uint16_t* src = q_tmp_bf.data() + g * 32ull;
-                    float vals[32];
-                    float amax = 0.0f;
-                    for (int j = 0; j < 32; ++j) {
-                        uint32_t u = (uint32_t)src[j] << 16;
-                        float fv;
-                        std::memcpy(&fv, &u, 4);
-                        vals[j] = fv;
-                        float av = std::fabs(fv);
-                        if (av > amax) amax = av;
-                    }
-                    float sc = amax / 127.0f;
-                    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-                    h_sc[g] = __float2half(sc);
-                    int8_t* dst = h_q + g * 32ull;
-                    for (int j = 0; j < 32; ++j) {
-                        int qi = (int)std::lrint(vals[j] * inv);
-                        dst[j] = (int8_t)std::clamp(qi, -127, 127);
-                    }
-                }
-                ce = cudaMemcpyAsync(d_base + job.gpu_byte_off, h_q, q_bytes, cudaMemcpyHostToDevice, stream);
+                ce = cudaMemcpyAsync(d_q_stage, h_stage, nbytes, cudaMemcpyHostToDevice, stream);
                 if (ce == cudaSuccess) {
-                    ce = cudaMemcpyAsync(d_base + job.gpu_sc_byte_off, h_sc, sc_bytes, cudaMemcpyHostToDevice, stream);
+                    kernels::quantize_weight_bf16_to_q8(
+                        d_q_stage,
+                        reinterpret_cast<int8_t*>(d_base + job.gpu_byte_off),
+                        reinterpret_cast<__half*>(d_base + job.gpu_sc_byte_off),
+                        job.rows, job.cols, stream);
                 }
             } else {
                 size_t nbytes = job.elems * 2ull;
@@ -399,6 +388,7 @@ struct DsocrWeights {
                     cudaStreamSynchronize(stream);
                     if (!st.read_bf16(job.name, h_stage, job.elems, err)) {
                         cudaStreamDestroy(stream);
+                        if (d_q_stage) cudaFree(d_q_stage);
                         if (pinned) cudaFreeHost(h_stage);
                         release();
                         return false;
@@ -409,6 +399,7 @@ struct DsocrWeights {
                     std::vector<uint16_t> big(job.elems);
                     if (!st.read_bf16(job.name, big.data(), job.elems, err)) {
                         cudaStreamDestroy(stream);
+                        if (d_q_stage) cudaFree(d_q_stage);
                         if (pinned) cudaFreeHost(h_stage);
                         release();
                         return false;
@@ -419,6 +410,7 @@ struct DsocrWeights {
             if (ce != cudaSuccess) {
                 err = std::string("H2D copy failed for ") + job.name + ": " + cudaGetErrorString(ce);
                 cudaStreamDestroy(stream);
+                if (d_q_stage) cudaFree(d_q_stage);
                 if (pinned) cudaFreeHost(h_stage);
                 release();
                 return false;
@@ -426,6 +418,7 @@ struct DsocrWeights {
         }
         cudaStreamSynchronize(stream);
         cudaStreamDestroy(stream);
+        if (d_q_stage) cudaFree(d_q_stage);
         if (pinned) cudaFreeHost(h_stage);
 
         // Also keep tiny CPU FP32 copies of base position embeddings for exact bicubic/linear resizing

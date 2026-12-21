@@ -91,9 +91,9 @@ void DsocrEngine::release() {
     cf(d_moe_acc_f32_);
     cf(d_moe_xq8_);
     cf(d_moe_xsc_);
-    cf(d_moe_pre_act_f32_);
     cf(d_moe_aq8_);
     cf(d_moe_asc_);
+    cf(d_moe_dequant_w_);
     cf(d_argmax_tmp_val_);
     cf(d_argmax_tmp_idx_);
     cf(d_argmax_ids_);
@@ -237,11 +237,11 @@ bool DsocrEngine::init(const std::string& model_dir, const EngineOptions& opts, 
     if (!alloc(&d_moe_grp_wts_,    (size_t)cfg_.n_routed_experts * 16, "moe_grp_wts")) return false;
     if (!alloc(&d_moe_acc_f32_,    Mpre * H, "moe_acc_f32")) return false;
     if (opts_.moe_q8) {
-        if (!alloc(&d_moe_xq8_,         Mpre * H, "moe_xq8")) return false;
-        if (!alloc(&d_moe_xsc_,         Mpre * (H / 32), "moe_xsc")) return false;
-        if (!alloc(&d_moe_pre_act_f32_, Mpre * Kexp * MI, "moe_pre_act_f32")) return false;
-        if (!alloc(&d_moe_aq8_,         Mpre * Kexp * MI, "moe_aq8")) return false;
-        if (!alloc(&d_moe_asc_,         Mpre * Kexp * (MI / 32), "moe_asc")) return false;
+        if (!alloc(&d_moe_xq8_,       Msm * H, "moe_xq8")) return false;
+        if (!alloc(&d_moe_xsc_,       Msm * (H / 32), "moe_xsc")) return false;
+        if (!alloc(&d_moe_aq8_,       Msm * Kexp * MI, "moe_aq8")) return false;
+        if (!alloc(&d_moe_asc_,       Msm * Kexp * (MI / 32), "moe_asc")) return false;
+        if (!alloc(&d_moe_dequant_w_, 2 * MI * H, "moe_dequant_w")) return false;
     }
     if (!alloc(&d_argmax_tmp_val_, Msm * 32, "argmax_tmp_val")) return false;
     if (!alloc(&d_argmax_tmp_idx_, Msm * 32, "argmax_tmp_idx")) return false;
@@ -371,10 +371,13 @@ void DsocrEngine::forward_layers_prefill(int M, int slot, int start_pos) {
                                                 d_moe_grp_meta_, d_moe_grp_wts_, d_moe_acc_f32_, d_hidden_,
                                                 M, H, MI, E, Kexp, stream_);
                 } else {
-                    kernels::moe_routed_prefill_q8_bf16(d_norm_, dl.exp_gu_q8, dl.exp_gu_sc, dl.exp_down_q8, dl.exp_down_sc,
-                                                        d_topk_idx_, d_topk_wt_,
-                                                        d_moe_xq8_, d_moe_xsc_, d_moe_pre_act_f32_, d_moe_aq8_, d_moe_asc_,
-                                                        d_moe_acc_f32_, d_hidden_,
+                    cudaMemcpyAsync(h_topk_idx.data(), d_topk_idx_, (size_t)M * Kexp * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+                    cudaMemcpyAsync(h_topk_wt.data(), d_topk_wt_, (size_t)M * Kexp * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+                    cudaStreamSynchronize(stream_);
+                    kernels::moe_routed_prefill_q8_bf16(cublas_, d_norm_, dl.exp_gu_q8, dl.exp_gu_sc, dl.exp_down_q8, dl.exp_down_sc,
+                                                        h_topk_idx.data(), h_topk_wt.data(),
+                                                        d_moe_pre_in_, d_moe_pre_gu_, d_moe_pre_act_, d_moe_pre_out_,
+                                                        d_moe_dequant_w_, d_moe_perm_tok_, d_moe_perm_wt_, d_hidden_,
                                                         M, H, MI, E, Kexp, stream_);
                 }
             } else if (M <= max_small_M_) {
