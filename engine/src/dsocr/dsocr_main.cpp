@@ -32,6 +32,7 @@ static void print_usage(const char* prog) {
         "  --kv-mb <int>            Paged KV cache budget in MiB (default: 2048)\n"
         "  --host <ip>              Server bind host (default: 0.0.0.0)\n"
         "  --port <int>             Server bind port (default: 8000)\n"
+        "  --no-warmup              Skip startup cuBLAS/CUDA-graph warmup in --serve mode\n"
         "  --served-model-name <s>  Model name returned by /v1/models (default: baidu/Unlimited-SVG)\n",
         prog);
 }
@@ -43,6 +44,7 @@ int main(int argc, char** argv) {
     std::string out_path;
     std::string verify_dir;
     bool serve = false;
+    bool no_warmup = false;
     bool preprocess = false;
     int max_tokens = 4096;
 
@@ -64,6 +66,7 @@ int main(int argc, char** argv) {
         else if (a == "--out") out_path = need("--out");
         else if (a == "--verify-dump") verify_dir = need("--verify-dump");
         else if (a == "--serve") serve = true;
+        else if (a == "--no-warmup") no_warmup = true;
         else if (a == "--preprocess") preprocess = true;
         else if (a == "--image-size") opts.image_size = std::stoi(need("--image-size"));
         else if (a == "--max-tokens") max_tokens = std::stoi(need("--max-tokens"));
@@ -104,6 +107,11 @@ int main(int argc, char** argv) {
     }
 
     if (serve) {
+        if (!no_warmup) {
+            if (!engine.warmup(err)) {
+                std::fprintf(stderr, "[WARN] warmup failed: %s\n", err.c_str());
+            }
+        }
         strata::dsocr::DsocrHttpServer server(engine, srv_cfg);
         return server.run() ? 0 : 1;
     }

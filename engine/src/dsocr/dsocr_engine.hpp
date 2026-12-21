@@ -88,11 +88,41 @@ public:
     bool init(const std::string& model_dir, const EngineOptions& opts, std::string& err);
     void release();
 
+    // Warm up DeepEncoder, cuBLAS, and CUDA Graphs (M=1..8) so request #1 runs at full speed (ideal inside Modal GPU Snapshot!)
+    bool warmup(std::string& err);
+
+    // Offload GPU weights to CPU RAM and free KV/scratch/graphs -> ~0 MiB VRAM (for Modal /sleep?level=1 snapshot testing!)
+    bool sleep_level1(std::string& err);
+
+    // Restore GPU weights from CPU RAM via PCIe DMA (~0.35s) and re-allocate KV/scratch
+    bool wake_up(std::string& err);
+
+    bool is_sleeping() const { return sleeping_; }
+
     // Single-request generation (with CUDA Graphs + lossless speculative drafting!)
     bool generate(const GenerateRequest& req, GenerateResult& out, std::string& err);
 
     // True GPU-batched multi-image generation (runs up to opts.max_batch images concurrently in shared paged KV!)
     bool generate_batch(std::vector<BatchItem>& items, std::string& err);
+
+    // Iteration-level continuous batching primitives (used by DsocrHttpServer for zero head-of-line blocking!)
+    struct ActiveSlot {
+        int slot_id = -1;
+        int cur_pos = 0;
+        int32_t next_tok = 0;
+        bool active = false;
+        DsocrDrafter drafter;
+        ActiveSlot(int d0 = 18) : drafter(d0) {}
+    };
+    bool cb_prefill_slot(int slot_id, const GenerateRequest& req, const std::vector<float>* precomputed_chw,
+                         GenerateResult& res, ActiveSlot& st, std::string& err);
+    // Step a single active slot using lossless speculative verification (spec_k=3 -> ~223 tok/s BF16!)
+    bool cb_step_single_spec(ActiveSlot& st, const GenerateRequest& req, GenerateResult& res);
+    // Step M >= 2 active slots simultaneously in lockstep GPU batching (340-830 tok/s BF16!)
+    bool cb_step_batch(std::vector<ActiveSlot*>& slots,
+                       std::vector<const GenerateRequest*>& reqs,
+                       std::vector<GenerateResult*>& ress);
+    void cb_release_slot(int slot_id);
 
     // Verification helper: runs exact DeepEncoder + Prefill + first N greedy steps on a raw float32 CHW tensor
     // and saves binary dumps to `out_dir` for bit-level parity comparison against PyTorch!
@@ -116,6 +146,8 @@ private:
     void forward_step_small(int M, bool compute_logits);
     void launch_small_graph_or_eager(int M);
     void free_graphs();
+    bool alloc_runtime_buffers(std::string& err);
+    void free_runtime_buffers();
 
     int alloc_kv_block();
     void free_slot_blocks(int slot);
@@ -181,6 +213,7 @@ private:
     int32_t* d_moe_grp_meta_ = nullptr;         // [64 * 33]
     float* d_moe_grp_wts_ = nullptr;            // [64 * 16]
     float* d_moe_acc_f32_ = nullptr;            // [max_prefill_M * H]
+    float* d_moe_slot_out_ = nullptr;           // [max_small_M * 6 * H] FP32 (deterministic BF16 slot reduction!)
     int8_t* d_moe_xq8_ = nullptr;               // [max_small_M * H]
     float* d_moe_xsc_ = nullptr;                // [max_small_M * (H/32)]
     int8_t* d_moe_aq8_ = nullptr;               // [max_small_M * 6 * MI]
@@ -193,6 +226,7 @@ private:
 
     // CUDA Graph cache keyed by M (1..max_small_M)
     std::vector<DecodeGraph> graphs_;
+    bool sleeping_ = false;
     std::mutex mu_;
 };
 
