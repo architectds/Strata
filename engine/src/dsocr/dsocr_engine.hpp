@@ -176,6 +176,12 @@ private:
 
     // Logits & greedy output
     float* d_logits_ = nullptr;                 // [max_small_M, vocab_size]
+    float* d_attn_split_ = nullptr;             // [max_small_M * num_heads * 8 * (head_dim + 2)]
+    int32_t* d_moe_grp_meta_ = nullptr;         // [64 * 33]
+    float* d_moe_grp_wts_ = nullptr;            // [64 * 16]
+    float* d_moe_acc_f32_ = nullptr;            // [max_small_M * H]
+    float* d_argmax_tmp_val_ = nullptr;         // [max_small_M * 32]
+    int32_t* d_argmax_tmp_idx_ = nullptr;       // [max_small_M * 32]
     int32_t* d_argmax_ids_ = nullptr;           // [max_small_M]
     int32_t* h_argmax_pinned_ = nullptr;        // [max_small_M]
 
