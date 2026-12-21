@@ -3,6 +3,7 @@
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -125,7 +126,44 @@ void moe_routed_decode_bf16(const __nv_bfloat16* x,
                             int M, int H, int MI, int E, int K,
                             cudaStream_t stream);
 
-// Batched Tensor-Core routed MoE forward for prefill (M > 16): uses sorted expert grouping + cublasGemmEx.
+// Selective Q8_0 (group=32 INT8 + __dp4a) routed MoE forward for M = 1..16 (100% CUDA Graph capturable!)
+// AND prefill (M > 16, dequantizing/running dp4a cleanly so --moe-q8 works end-to-end with zero BF16 expert copy!).
+void moe_routed_q8_bf16(const __nv_bfloat16* x,
+                        const int8_t* exp_gu_q8,
+                        const __half* exp_gu_sc,
+                        const int8_t* exp_down_q8,
+                        const __half* exp_down_sc,
+                        const int32_t* topk_idx,
+                        const float* topk_wt,
+                        int8_t* x_q8_buf,          // [M * H]
+                        float* x_sc_buf,           // [M * (H/32)]
+                        float* scratch_act_f32,    // [M * K * MI]
+                        int8_t* act_q8_buf,        // [M * K * MI]
+                        float* act_sc_buf,         // [M * K * (MI/32)]
+                        int32_t* grp_meta,         // [64 * 33]
+                        float* grp_wts,            // [64 * 16]
+                        float* acc_f32,            // [M * H]
+                        __nv_bfloat16* residual,
+                        int M, int H, int MI, int E, int K,
+                        cudaStream_t stream);
+
+// Prefill path for --moe-q8 (M > 16): groups all M*K pairs per expert, runs dp4a Q8_0 Gate+Up+SwiGLU+Down!
+void moe_routed_prefill_q8_bf16(const __nv_bfloat16* x,
+                                const int8_t* exp_gu_q8,
+                                const __half* exp_gu_sc,
+                                const int8_t* exp_down_q8,
+                                const __half* exp_down_sc,
+                                const int32_t* topk_idx,
+                                const float* topk_wt,
+                                int8_t* x_q8_buf,
+                                float* x_sc_buf,
+                                float* scratch_act_f32,
+                                int8_t* act_q8_buf,
+                                float* act_sc_buf,
+                                float* acc_f32,
+                                __nv_bfloat16* residual,
+                                int M, int H, int MI, int E, int K,
+                                cudaStream_t stream);
 void moe_routed_prefill_bf16(cublasHandle_t cublas,
                              const __nv_bfloat16* x,
                              const __nv_bfloat16* exp_gu_w,

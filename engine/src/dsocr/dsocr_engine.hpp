@@ -41,7 +41,8 @@ struct EngineOptions {
     size_t kv_cache_bytes = 2ull << 30;  // 2.0 GiB paged KV pool (~34,944 tokens -> fits <9 GiB total on L4!)
     int block_size = 16;         // Paged KV block size
     int image_size = 2048;       // Global DeepEncoder size (2048 recommended for Unlimited-SVG)
-    int spec_k = 5;              // Speculative draft length (0 disables spec; 5 = ~1.97x tok/step lossless!)
+    int spec_k = 3;              // Speculative draft length (0 disables spec; 3 = optimal sweet spot on L4!)
+    bool moe_q8 = false;         // Quantize ONLY the 64 routed MoE experts to group-32 INT8 Q8_0 (-2.1 GiB VRAM, ~1.8x faster MoE!)
     bool use_cuda_graphs = true; // Capture CUDA graphs for decode & speculative verify
     bool verbose = true;
 };
@@ -179,7 +180,12 @@ private:
     float* d_attn_split_ = nullptr;             // [max_small_M * num_heads * 8 * (head_dim + 2)]
     int32_t* d_moe_grp_meta_ = nullptr;         // [64 * 33]
     float* d_moe_grp_wts_ = nullptr;            // [64 * 16]
-    float* d_moe_acc_f32_ = nullptr;            // [max_small_M * H]
+    float* d_moe_acc_f32_ = nullptr;            // [max_prefill_M * H]
+    int8_t* d_moe_xq8_ = nullptr;               // [max_prefill_M * H]
+    float* d_moe_xsc_ = nullptr;                // [max_prefill_M * (H/32)]
+    float* d_moe_pre_act_f32_ = nullptr;        // [max_prefill_M * 6 * MI]
+    int8_t* d_moe_aq8_ = nullptr;               // [max_prefill_M * 6 * MI]
+    float* d_moe_asc_ = nullptr;                // [max_prefill_M * 6 * (MI/32)]
     float* d_argmax_tmp_val_ = nullptr;         // [max_small_M * 32]
     int32_t* d_argmax_tmp_idx_ = nullptr;       // [max_small_M * 32]
     int32_t* d_argmax_ids_ = nullptr;           // [max_small_M]

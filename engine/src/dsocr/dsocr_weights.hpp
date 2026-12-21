@@ -7,6 +7,7 @@
 #include "../nemochonk/nc_safetensors.hpp"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -68,8 +69,15 @@ struct DecoderLayerWeights {
     const __nv_bfloat16* gate_w = nullptr;       // [64, 1280]
     const __nv_bfloat16* shared_gu_w = nullptr;  // packed [2*1792, 1280] = [gate; up]
     const __nv_bfloat16* shared_down_w = nullptr;// [1280, 1792]
-    const __nv_bfloat16* exp_gu_w = nullptr;     // packed [64, 2*896, 1280]
-    const __nv_bfloat16* exp_down_w = nullptr;   // packed [64, 1280, 896]
+    const __nv_bfloat16* exp_gu_w = nullptr;     // packed [64, 2*896, 1280] (BF16 mode)
+    const __nv_bfloat16* exp_down_w = nullptr;   // packed [64, 1280, 896] (BF16 mode)
+
+    // Optional Selective Q8_0 (group=32 INT8) for ONLY the 64 routed experts (--moe-q8)
+    bool moe_is_q8 = false;
+    const int8_t* exp_gu_q8 = nullptr;           // [64, 2*896, 1280] int8
+    const __half* exp_gu_sc = nullptr;           // [64, 2*896, 1280/32] fp16
+    const int8_t* exp_down_q8 = nullptr;         // [64, 1280, 896] int8
+    const __half* exp_down_sc = nullptr;         // [64, 1280, 896/32] fp16
 };
 
 struct DsocrWeights {
@@ -125,7 +133,7 @@ struct DsocrWeights {
         }
     }
 
-    bool load(const std::string& model_dir, const DsocrConfig& cfg, std::string& err, bool verbose = true) {
+    bool load(const std::string& model_dir, const DsocrConfig& cfg, std::string& err, bool verbose = true, bool moe_q8 = false) {
         release();
         auto t0 = std::chrono::steady_clock::now();
 
@@ -137,25 +145,34 @@ struct DsocrWeights {
             std::string name;
             size_t gpu_byte_off;
             size_t elems;
+            // Optional Q8_0 (group=32) quantization job for routed MoE experts
+            bool quant_q8 = false;
+            size_t gpu_sc_byte_off = 0;
+            int rows = 0;
+            int cols = 0;
         };
         std::vector<CopyJob> jobs;
         jobs.reserve(2800);
         size_t cursor = 0;
 
         auto align256 = [](size_t x) { return (x + 255ull) & ~255ull; };
-        auto alloc_bf16 = [&](size_t elems) -> size_t {
+        auto alloc_bytes = [&](size_t nbytes) -> size_t {
             cursor = align256(cursor);
             size_t off = cursor;
-            cursor += elems * 2ull;
+            cursor += nbytes;
             return off;
         };
+        auto alloc_bf16 = [&](size_t elems) -> size_t { return alloc_bytes(elems * 2ull); };
         auto queue_one = [&](const std::string& name, size_t elems) -> size_t {
             size_t off = alloc_bf16(elems);
-            jobs.push_back({name, off, elems});
+            jobs.push_back({name, off, elems, false, 0, 0, 0});
             return off;
         };
         auto queue_into = [&](const std::string& name, size_t off, size_t elems) {
-            jobs.push_back({name, off, elems});
+            jobs.push_back({name, off, elems, false, 0, 0, 0});
+        };
+        auto queue_q8_into = [&](const std::string& name, size_t q_off, size_t sc_off, int rows, int cols) {
+            jobs.push_back({name, q_off, (size_t)rows * cols, true, sc_off, rows, cols});
         };
 
         // Record offsets, then bind pointers after single cudaMalloc
@@ -246,6 +263,7 @@ struct DsocrWeights {
             size_t in_norm_w, qkv_w, o_proj_w, post_norm_w;
             size_t dense_gu_w, dense_down_w;
             size_t gate_w, shared_gu_w, shared_down_w, exp_gu_w, exp_down_w;
+            size_t exp_gu_q8, exp_gu_sc, exp_down_q8, exp_down_sc;
         };
         std::vector<LayerOff> layer_offs((size_t)cfg.num_hidden_layers);
         for (int l = 0; l < cfg.num_hidden_layers; ++l) {
@@ -280,17 +298,32 @@ struct DsocrWeights {
                 queue_into(p + "mlp.shared_experts.up_proj.weight", lo.shared_gu_w + SI * H * 2, SI * H);
                 lo.shared_down_w = queue_one(p + "mlp.shared_experts.down_proj.weight", H * SI);
 
-                // Contiguous 64-expert stacks:
-                // exp_gu_w[e] = [gate_e (MI x H); up_e (MI x H)]
-                // exp_down_w[e] = [down_e (H x MI)]
-                lo.exp_gu_w = alloc_bf16(E * 2 * MI * H);
-                lo.exp_down_w = alloc_bf16(E * H * MI);
-                for (size_t e = 0; e < E; ++e) {
-                    std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
-                    size_t gu_base = lo.exp_gu_w + e * (2 * MI * H * 2);
-                    queue_into(ep + "gate_proj.weight", gu_base, MI * H);
-                    queue_into(ep + "up_proj.weight", gu_base + MI * H * 2, MI * H);
-                    queue_into(ep + "down_proj.weight", lo.exp_down_w + e * (H * MI * 2), H * MI);
+                if (!moe_q8) {
+                    lo.exp_gu_w = alloc_bf16(E * 2 * MI * H);
+                    lo.exp_down_w = alloc_bf16(E * H * MI);
+                    for (size_t e = 0; e < E; ++e) {
+                        std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
+                        size_t gu_base = lo.exp_gu_w + e * (2 * MI * H * 2);
+                        queue_into(ep + "gate_proj.weight", gu_base, MI * H);
+                        queue_into(ep + "up_proj.weight", gu_base + MI * H * 2, MI * H);
+                        queue_into(ep + "down_proj.weight", lo.exp_down_w + e * (H * MI * 2), H * MI);
+                    }
+                } else {
+                    lo.exp_gu_q8 = alloc_bytes(E * 2 * MI * H);
+                    lo.exp_gu_sc = alloc_bytes(E * 2 * MI * (H / 32) * 2);
+                    lo.exp_down_q8 = alloc_bytes(E * H * MI);
+                    lo.exp_down_sc = alloc_bytes(E * H * (MI / 32) * 2);
+                    for (size_t e = 0; e < E; ++e) {
+                        std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
+                        size_t gq_base = lo.exp_gu_q8 + e * (2 * MI * H);
+                        size_t gs_base = lo.exp_gu_sc + e * (2 * MI * (H / 32) * 2);
+                        queue_q8_into(ep + "gate_proj.weight", gq_base, gs_base, (int)MI, (int)H);
+                        queue_q8_into(ep + "up_proj.weight", gq_base + MI * H, gs_base + MI * (H / 32) * 2, (int)MI, (int)H);
+                        queue_q8_into(ep + "down_proj.weight",
+                                      lo.exp_down_q8 + e * (H * MI),
+                                      lo.exp_down_sc + e * (H * (MI / 32) * 2),
+                                      (int)H, (int)MI);
+                    }
                 }
             }
         }
@@ -318,29 +351,70 @@ struct DsocrWeights {
         cudaStreamCreate(&stream);
 
         uint8_t* d_base = static_cast<uint8_t*>(d_arena);
+        std::vector<uint16_t> q_tmp_bf;
         for (const auto& job : jobs) {
-            size_t nbytes = job.elems * 2ull;
-            if (nbytes <= kStageBytes) {
-                // Synchronize previous async copy using the single staging buffer before overwriting
-                cudaStreamSynchronize(stream);
-                if (!st.read_bf16(job.name, h_stage, job.elems, err)) {
+            if (job.quant_q8) {
+                // Read BF16 tensor on host, quantize per-group-32 symmetric INT8 (Q8_0) + FP16 scale, upload directly!
+                q_tmp_bf.resize(job.elems);
+                if (!st.read_bf16(job.name, q_tmp_bf.data(), job.elems, err)) {
                     cudaStreamDestroy(stream);
                     if (pinned) cudaFreeHost(h_stage);
                     release();
                     return false;
                 }
-                ce = cudaMemcpyAsync(d_base + job.gpu_byte_off, h_stage, nbytes, cudaMemcpyHostToDevice, stream);
+                const size_t q_bytes = job.elems;
+                const size_t n_grp = job.elems / 32ull;
+                const size_t sc_bytes = n_grp * 2ull;
+                cudaStreamSynchronize(stream);
+                int8_t* h_q = static_cast<int8_t*>(h_stage);
+                __half* h_sc = reinterpret_cast<__half*>(static_cast<uint8_t*>(h_stage) + ((q_bytes + 255ull) & ~255ull));
+                for (size_t g = 0; g < n_grp; ++g) {
+                    const uint16_t* src = q_tmp_bf.data() + g * 32ull;
+                    float vals[32];
+                    float amax = 0.0f;
+                    for (int j = 0; j < 32; ++j) {
+                        uint32_t u = (uint32_t)src[j] << 16;
+                        float fv;
+                        std::memcpy(&fv, &u, 4);
+                        vals[j] = fv;
+                        float av = std::fabs(fv);
+                        if (av > amax) amax = av;
+                    }
+                    float sc = amax / 127.0f;
+                    float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                    h_sc[g] = __float2half(sc);
+                    int8_t* dst = h_q + g * 32ull;
+                    for (int j = 0; j < 32; ++j) {
+                        int qi = (int)std::lrint(vals[j] * inv);
+                        dst[j] = (int8_t)std::clamp(qi, -127, 127);
+                    }
+                }
+                ce = cudaMemcpyAsync(d_base + job.gpu_byte_off, h_q, q_bytes, cudaMemcpyHostToDevice, stream);
+                if (ce == cudaSuccess) {
+                    ce = cudaMemcpyAsync(d_base + job.gpu_sc_byte_off, h_sc, sc_bytes, cudaMemcpyHostToDevice, stream);
+                }
             } else {
-                // Large tensors (embed_tokens, lm_head ~331 MiB): stream in chunks via direct read
-                cudaStreamSynchronize(stream);
-                std::vector<uint16_t> big(job.elems);
-                if (!st.read_bf16(job.name, big.data(), job.elems, err)) {
-                    cudaStreamDestroy(stream);
-                    if (pinned) cudaFreeHost(h_stage);
-                    release();
-                    return false;
+                size_t nbytes = job.elems * 2ull;
+                if (nbytes <= kStageBytes) {
+                    cudaStreamSynchronize(stream);
+                    if (!st.read_bf16(job.name, h_stage, job.elems, err)) {
+                        cudaStreamDestroy(stream);
+                        if (pinned) cudaFreeHost(h_stage);
+                        release();
+                        return false;
+                    }
+                    ce = cudaMemcpyAsync(d_base + job.gpu_byte_off, h_stage, nbytes, cudaMemcpyHostToDevice, stream);
+                } else {
+                    cudaStreamSynchronize(stream);
+                    std::vector<uint16_t> big(job.elems);
+                    if (!st.read_bf16(job.name, big.data(), job.elems, err)) {
+                        cudaStreamDestroy(stream);
+                        if (pinned) cudaFreeHost(h_stage);
+                        release();
+                        return false;
+                    }
+                    ce = cudaMemcpy(d_base + job.gpu_byte_off, big.data(), nbytes, cudaMemcpyHostToDevice);
                 }
-                ce = cudaMemcpy(d_base + job.gpu_byte_off, big.data(), nbytes, cudaMemcpyHostToDevice);
             }
             if (ce != cudaSuccess) {
                 err = std::string("H2D copy failed for ") + job.name + ": " + cudaGetErrorString(ce);
@@ -428,15 +502,24 @@ struct DsocrWeights {
                 dl.gate_w = ptr(lo.gate_w);
                 dl.shared_gu_w = ptr(lo.shared_gu_w);
                 dl.shared_down_w = ptr(lo.shared_down_w);
-                dl.exp_gu_w = ptr(lo.exp_gu_w);
-                dl.exp_down_w = ptr(lo.exp_down_w);
+                dl.moe_is_q8 = moe_q8;
+                if (!moe_q8) {
+                    dl.exp_gu_w = ptr(lo.exp_gu_w);
+                    dl.exp_down_w = ptr(lo.exp_down_w);
+                } else {
+                    dl.exp_gu_q8 = reinterpret_cast<const int8_t*>(d_base + lo.exp_gu_q8);
+                    dl.exp_gu_sc = reinterpret_cast<const __half*>(d_base + lo.exp_gu_sc);
+                    dl.exp_down_q8 = reinterpret_cast<const int8_t*>(d_base + lo.exp_down_q8);
+                    dl.exp_down_sc = reinterpret_cast<const __half*>(d_base + lo.exp_down_sc);
+                }
             }
         }
 
         if (verbose) {
             double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            std::fprintf(stderr, "[strata-dsocr] Loaded %zu tensors (%.2f GiB BF16) in %.2f s (%.2f GiB/s)\n",
+            std::fprintf(stderr, "[strata-dsocr] Loaded %zu tensors (%.2f GiB %s) in %.2f s (%.2f GiB/s)\n",
                          jobs.size(), (double)arena_bytes / (1024.0 * 1024.0 * 1024.0),
+                         moe_q8 ? "BF16+MoE-Q8_0" : "BF16",
                          sec, ((double)arena_bytes / (1024.0 * 1024.0 * 1024.0)) / std::max(sec, 1e-6));
         }
         return true;
