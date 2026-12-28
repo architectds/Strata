@@ -248,6 +248,7 @@ private:
         std::chrono::steady_clock::time_point t_start;
         bool ok = false;
         bool done = false;
+        std::atomic<bool> left{false};  // the streaming client has closed its connection: stop decoding
         std::mutex m;
         std::condition_variable cv;
     };
@@ -326,6 +327,11 @@ private:
                         finish_slot(free_s, true, "");
                     }
                 }
+            }
+
+            // A client that left gets no more tokens: its slot and KV blocks go to the others
+            for (int s = 0; s < max_b; ++s) {
+                if (active[(size_t)s] && active[(size_t)s]->job->left.load()) finish_slot(s, false, "client left");
             }
 
             // 3. Collect currently active slots and execute ONE decode iteration
@@ -487,12 +493,12 @@ private:
                 "Cache-Control: no-cache\r\n"
                 "Connection: close\r\n\r\n";
             srv_detail::send_all(fd, hdr.data(), hdr.size());
-            job->req.on_token = [fd, model = cfg_.model_name](const std::string& piece) {
+            job->req.on_token = [fd, model = cfg_.model_name, left = &job->left](const std::string& piece) {  // `left` lives in the job that owns this
                 std::string chunk = "data: {\"id\":\"chatcmpl-strata\",\"object\":\"chat.completion.chunk\","
                                     "\"model\":" + srv_detail::json_escape(model) + ","
                                     "\"choices\":[{\"index\":0,\"delta\":{\"content\":" +
                                     srv_detail::json_escape(piece) + "},\"finish_reason\":null}]}\n\n";
-                srv_detail::send_all(fd, chunk.data(), chunk.size());
+                if (!srv_detail::send_all(fd, chunk.data(), chunk.size())) left->store(true);
             };
         }
 

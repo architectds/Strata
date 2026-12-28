@@ -270,6 +270,7 @@ bool DsocrEngine::init(const std::string& model_dir, const EngineOptions& opts, 
 
     auto t0 = std::chrono::steady_clock::now();
     if (!cfg_.load_from_dir(model_dir, err)) return false;
+    opts_.max_seq_len = std::clamp(opts_.max_seq_len, max_prefill_M_, cfg_.max_position_embeddings);
     if (!tok_.load(model_dir, err)) return false;
     seed_default_svg_prior();
 

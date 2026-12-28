@@ -30,6 +30,7 @@ static void print_usage(const char* prog) {
         "  --no-cuda-graphs         Disable CUDA Graphs\n"
         "  --max-batch <int>        Max concurrent batch slots (default: 16)\n"
         "  --kv-mb <int>            Paged KV cache budget in MiB (default: 2048)\n"
+        "  --max-seq-len <int>      Longest request, prompt + output (default: 8192, at most the model's own)\n"
         "  --host <ip>              Server bind host (default: 0.0.0.0)\n"
         "  --port <int>             Server bind port (default: 8000)\n"
         "  --no-warmup              Skip startup cuBLAS/CUDA-graph warmup in --serve mode\n"
@@ -75,6 +76,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-cuda-graphs") opts.use_cuda_graphs = false;
         else if (a == "--max-batch") opts.max_batch = std::stoi(need("--max-batch"));
         else if (a == "--kv-mb") opts.kv_cache_bytes = (size_t)std::stoull(need("--kv-mb")) << 20;
+        else if (a == "--max-seq-len") opts.max_seq_len = std::stoi(need("--max-seq-len"));
         else if (a == "--host") srv_cfg.host = need("--host");
         else if (a == "--port") srv_cfg.port = std::stoi(need("--port"));
         else if (a == "--served-model-name") srv_cfg.model_name = need("--served-model-name");
