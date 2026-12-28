@@ -331,7 +331,10 @@ private:
 
             // A client that left gets no more tokens: its slot and KV blocks go to the others
             for (int s = 0; s < max_b; ++s) {
-                if (active[(size_t)s] && active[(size_t)s]->job->left.load()) finish_slot(s, false, "client left");
+                if (!active[(size_t)s] || !active[(size_t)s]->job->left.load()) continue;
+                fprintf(stderr, "[strata-dsocr] client left: stopped after %zu tokens\n",
+                        active[(size_t)s]->job->res.token_ids.size());
+                finish_slot(s, false, "client left");
             }
 
             // 3. Collect currently active slots and execute ONE decode iteration
