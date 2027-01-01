@@ -438,14 +438,14 @@ class StrataH3Engine:
             # Head-chunked dense attention (14 heads/chunk = 4 chunks):
             # Avoids 1.55 GiB full-head Q/K/V transpose copies (peak VRAM ~13.3 GiB on 16 GB card, 0% speed loss).
             attn_out_3d = torch.empty((s, self.heads, self.head_dim), dtype=x.dtype, device=self.device)
-            h_step = 14
+            h_step = 7 if use_sage3 else 14  # block means need extra memory: 7 heads at a time keeps 16 GB cards safe
             for h0 in range(0, self.heads, h_step):
                 h1 = min(self.heads, h0 + h_step)
                 qh = q[0, :, h0:h1].transpose(0, 1).unsqueeze(0).contiguous()
                 kh = k[0, :, h0:h1].transpose(0, 1).unsqueeze(0).contiguous()
                 vh = v[:, h0:h1].transpose(0, 1).unsqueeze(0).contiguous()
                 if use_sage3:
-                    oh = sageattn3_blackwell(qh, kh, vh, is_causal=False, per_block_mean=False)
+                    oh = sageattn3_blackwell(qh, kh, vh, is_causal=False)
                 else:
                     oh = ck.int8_attention(qh, kh, vh)
                 attn_out_3d[:, h0:h1] = oh[0].transpose(0, 1)

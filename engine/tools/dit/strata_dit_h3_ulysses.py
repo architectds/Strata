@@ -181,6 +181,8 @@ class DualGpuUlyssesH3:
                 ]
             elif self.comm_mode == "bf16_all":
                 parts = [("bf16", sp["fp8_nbytes"] * 2, 0)] * 3
+            elif self.comm_mode == "int8_all":
+                parts = [("int8", sp["fp8_nbytes"], sp["rows"] * 2)] * 3
             else:  # fp8_all
                 parts = [("fp8", sp["fp8_nbytes"], 0)] * 3
             off = 16  # 3x f32 scales at [0:12]
@@ -195,6 +197,8 @@ class DualGpuUlyssesH3:
                 kind, nb1, nb2 = "nvfp4", sp["qx_nbytes"], sp["bs_nbytes"]
             elif self.comm_mode == "bf16_all":
                 kind, nb1, nb2 = "bf16", sp["fp8_nbytes"] * 2, 0
+            elif self.comm_mode == "int8_all":
+                kind, nb1, nb2 = "int8", sp["fp8_nbytes"], sp["rows"] * 2
             else:
                 kind, nb1, nb2 = "fp8", sp["fp8_nbytes"], 0
             return 16 + nb1 + nb2, (kind, 16, nb1, 16 + nb1, nb2)
@@ -266,6 +270,12 @@ class DualGpuUlyssesH3:
             buf_u8[off2:off2 + nb2].copy_(bs.view(torch.uint8).reshape(-1))
         elif kind == "bf16":
             buf_u8[off1:off1 + nb1].copy_(x2.contiguous().view(torch.uint8).reshape(-1))
+        elif kind == "int8":
+            # One scale per row (token x head): a large value in one row no longer costs precision in the others.
+            sc = (x2.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-12)
+            q8 = x2.float().div_(sc).round_().clamp_(-127.0, 127.0).to(torch.int8)
+            buf_u8[off1:off1 + nb1].copy_(q8.view(torch.uint8).reshape(-1))
+            buf_u8[off2:off2 + nb2].copy_(sc.contiguous().view(torch.uint8).reshape(-1))
         else:
             sc = (x2.abs().amax() / 400.0).to(torch.float32).clamp(min=1e-12)
             q8 = (x2 / sc.to(x2.dtype)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
@@ -280,6 +290,9 @@ class DualGpuUlyssesH3:
         kind, off1, nb1, off2, nb2 = entry
         if kind == "bf16":
             return buf_u8[off1:off1 + nb1].view(torch.bfloat16).view(hc, sp["s_loc"], d).clone()
+        if kind == "int8":
+            sc = buf_u8[off2:off2 + nb2].view(torch.bfloat16).view(hc, sp["s_loc"], 1)
+            return buf_u8[off1:off1 + nb1].view(torch.int8).view(hc, sp["s_loc"], d).to(torch.bfloat16).mul_(sc)
         sc = buf_u8[scale_slot * 4:(scale_slot + 1) * 4].view(torch.float32)[0]
         if kind == "nvfp4":
             qx = buf_u8[off1:off1 + nb1].view(sp["qx_shape"])
@@ -474,7 +487,7 @@ class DualGpuUlyssesH3:
                             oc = ck.int8_attention(full[0:1], full[1:2], full[2:3])[0]
                         else:
                             oc = sageattn3_blackwell(
-                                full[0:1], full[1:2], full[2:3], is_causal=False, per_block_mean=False
+                                full[0:1], full[1:2], full[2:3], is_causal=False
                             )[0]  # [Hc, S, 128]
                         if rank == 0:
                             attn_local[ho:heo].copy_(oc[:, :s0])
@@ -691,7 +704,7 @@ def main():
     ap.add_argument("--ref-dir", default=str(BENCH_ROOT / "h3_dense"))
     ap.add_argument("--sage3-ref-dir", default=str(BENCH_ROOT / "strata_h3_H7_sage3"))
     ap.add_argument("--out-name", default="strata_h3_H8_ul_nvfp4all")
-    ap.add_argument("--comm-mode", choices=["nvfp4_qk_fp8_v", "nvfp4_all", "fp8_all", "bf16_all"], default="nvfp4_all")
+    ap.add_argument("--comm-mode", choices=["nvfp4_qk_fp8_v", "nvfp4_all", "fp8_all", "int8_all", "bf16_all"], default="nvfp4_all")
     ap.add_argument("--attn-backend", choices=["sage3", "int8"], default="sage3")
     ap.add_argument("--chunks", type=int, default=7, help="Head chunks per GPU (divides 28: 7->4h, 4->7h, 2->14h)")
     ap.add_argument("--steps", type=int, default=8)

@@ -700,7 +700,7 @@ class StudioRuntime:
             # 2. Ensure DiT engine loaded
             if is_ulysses:
                 ab = "int8" if mode in ("ulysses_int8", "ulysses_int8_bf16") else "sage3"
-                cm = "bf16_all" if mode == "ulysses_int8_bf16" else ("fp8_all" if mode == "ulysses_int8" else "nvfp4_all")
+                cm = "bf16_all" if mode == "ulysses_int8_bf16" else ("int8_all" if mode == "ulysses_int8" else "nvfp4_all")
                 self._ensure_h3_ulysses(use_lora=use_lora, attn_backend=ab, comm_mode=cm)
                 eng = self._h3_ulysses
                 dit_dev = eng.devices[0]
@@ -757,6 +757,7 @@ class StudioRuntime:
             ms.set_parameters(shift=12.0, multiplier=1.0)
             sigmas = comfy.samplers.simple_scheduler(ms, steps).to(dit_dev)
 
+            torch.cuda.set_device(dit_dev)  # the previous segment's VAE step leaves the peer GPU selected
             text_refined = text_cached["text_refined_cpu"].to(dit_dev)
             rope_arg = rope_freqs_cpu if is_ulysses else rope_freqs_cpu.to(dit_dev)
             text_tags = text_cached["text_tags"]
