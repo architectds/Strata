@@ -28,13 +28,16 @@ import concurrent.futures
 import datetime
 import gc
 import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import math
 import mimetypes
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -42,7 +45,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlparse
 
 THIS_DIR = Path(__file__).resolve().parent
 COMFY_ROOT = Path(r"D:\ai\ComfyUI\ComfyUI")
@@ -252,75 +255,129 @@ def _split_storyboard_prompts(prompt: str, segments: int) -> list[str]:
     return [parts[min(i, len(parts) - 1)] for i in range(segments)]
 
 
+def _load_or_create_token(cli_token: str | None) -> str:
+    """Return explicit CLI token or a persistent per-machine random token stored in ~/.strata_dit_token."""
+    if cli_token:
+        return cli_token.strip()
+    tok_path = Path.home() / ".strata_dit_token"
+    if tok_path.exists():
+        t = tok_path.read_text(encoding="utf-8").strip()
+        if len(t) >= 16:
+            return t
+    t = secrets.token_urlsafe(18)
+    tok_path.write_text(t + "\n", encoding="utf-8")
+    return t
+
+
+def _validate_uploaded_image(path_str: str | None) -> str | None:
+    """Restrict image inputs strictly to verified image files inside UPLOAD_ROOT (prevents arbitrary file read)."""
+    if not path_str:
+        return None
+    p = Path(path_str).resolve()
+    root = UPLOAD_ROOT.resolve()
+    if root not in p.parents or not p.is_file():
+        raise ValueError("Invalid first_frame_path: must be a file uploaded via /api/upload.")
+    if p.stat().st_size > 25 * 1024 * 1024:
+        raise ValueError("Uploaded image exceeds 25 MB limit.")
+    from PIL import Image
+    with Image.open(p) as im:
+        im.verify()
+    return str(p)
+
+
 def _encode_h3_prompt_subprocess(prompt: str, width: int, height: int, length: int, gpu: int = 1,
                                  first_frame_path: str | None = None) -> dict:
-    """Encode MiniMax H3 prompt (+ optional first frame) with Qwen3-VL-32B w4a8 in an isolated aimdo subprocess."""
+    """Encode MiniMax H3 prompt (+ optional verified upload) via JSON-args subprocess (zero code injection, 0 leaked VRAM)."""
     import torch
 
-    with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as tf:
-        tmp_path = tf.name
-    ff_str = str(first_frame_path) if (first_frame_path and Path(first_frame_path).exists()) else ""
-    code = (
-        "import sys, numpy as np\n"
+    with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as tf_out:
+        out_path = tf_out.name
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", encoding="utf-8", delete=False) as tf_in:
+        json.dump({
+            "this_dir": str(THIS_DIR),
+            "gpu": int(gpu),
+            "prompt": str(prompt),
+            "width": int(width),
+            "height": int(height),
+            "length": int(length),
+            "first_frame_path": str(first_frame_path or ""),
+            "out_path": out_path,
+        }, tf_in)
+        cfg_path = tf_in.name
+
+    script = (
+        "import json, sys, numpy as np\n"
         "from PIL import Image\n"
-        f"sys.path.insert(0, {str(THIS_DIR)!r})\n"
+        "cfg = json.load(open(sys.argv[1], 'r', encoding='utf-8'))\n"
+        "sys.path.insert(0, cfg['this_dir'])\n"
         "from bench_baseline import boot_comfy\n"
-        f"torch, _, _ = boot_comfy({gpu})\n"
+        "torch, _, _ = boot_comfy(cfg['gpu'])\n"
         "import nodes\n"
         "from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageToVideo\n"
-        f"ff_path = {ff_str!r}\n"
         "ff_tensor = None\n"
-        "if ff_path:\n"
-        "    im = Image.open(ff_path).convert('RGB')\n"
+        "if cfg['first_frame_path']:\n"
+        "    im = Image.open(cfg['first_frame_path']).convert('RGB')\n"
         "    ff_tensor = torch.from_numpy(np.array(im, dtype=np.float32) / 255.0).unsqueeze(0)\n"
         "with torch.inference_mode():\n"
         "    clip = nodes.CLIPLoader().load_clip('qwen3vl_32b_minimax_h3-w4a8_convrot.safetensors', type='minimax', device='default')[0]\n"
         "    v_vae = nodes.VAELoader().load_vae('minimax_h3_video_vae_int8_convrot.safetensors')[0]\n"
-        f"    cond, _ = MiniMaxH3ImageToVideo.execute(clip, v_vae, {prompt!r}, {width}, {height}, {length}, first_frame=ff_tensor)\n"
+        "    cond, _ = MiniMaxH3ImageToVideo.execute(clip, v_vae, cfg['prompt'], cfg['width'], cfg['height'], cfg['length'], first_frame=ff_tensor)\n"
         "    torch.cuda.synchronize()\n"
-        f"torch.save({{'cond': cond, 'width': {width}, 'height': {height}, 'length': {length}}}, {tmp_path!r})\n"
+        "torch.save({'cond': cond, 'width': cfg['width'], 'height': cfg['height'], 'length': cfg['length']}, cfg['out_path'])\n"
     )
     try:
-        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180)
+        proc = subprocess.run([sys.executable, "-c", script, cfg_path], capture_output=True, text=True, timeout=180)
         if proc.returncode != 0:
             raise RuntimeError(f"Qwen3-VL encode failed (rc={proc.returncode}):\n{proc.stderr[-1500:]}")
-        return torch.load(tmp_path, weights_only=False)
+        return torch.load(out_path, weights_only=False)
     finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+        for fp in (out_path, cfg_path):
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
 
 
 def _encode_wan_prompt_subprocess(prompt: str, gpu: int = 1) -> dict:
-    """Encode Wan 2.2 UMT5 prompt on GPU in ~4s (vs 37s on CPU) with 0 leaked VRAM."""
+    """Encode Wan 2.2 UMT5 prompt on GPU via JSON-args subprocess (zero code injection, 0 leaked VRAM)."""
     import torch
 
-    with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as tf:
-        tmp_path = tf.name
-    code = (
-        "import sys\n"
-        f"sys.path.insert(0, {str(THIS_DIR)!r})\n"
+    with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as tf_out:
+        out_path = tf_out.name
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", encoding="utf-8", delete=False) as tf_in:
+        json.dump({
+            "this_dir": str(THIS_DIR),
+            "gpu": int(gpu),
+            "prompt": str(prompt),
+            "out_path": out_path,
+        }, tf_in)
+        cfg_path = tf_in.name
+
+    script = (
+        "import json, sys\n"
+        "cfg = json.load(open(sys.argv[1], 'r', encoding='utf-8'))\n"
+        "sys.path.insert(0, cfg['this_dir'])\n"
         "from bench_baseline import boot_comfy\n"
-        f"torch, _, _ = boot_comfy({gpu})\n"
+        "torch, _, _ = boot_comfy(cfg['gpu'])\n"
         "import nodes\n"
         "with torch.inference_mode():\n"
         "    clip = nodes.CLIPLoader().load_clip('umt5_xxl_fp8_e4m3fn_scaled.safetensors', type='wan', device='default')[0]\n"
-        f"    pos = nodes.CLIPTextEncode().encode(clip, {prompt!r})[0]\n"
+        "    pos = nodes.CLIPTextEncode().encode(clip, cfg['prompt'])[0]\n"
         "    neg = nodes.CLIPTextEncode().encode(clip, '')[0]\n"
         "    torch.cuda.synchronize()\n"
-        f"torch.save({{'pos': pos, 'neg': neg}}, {tmp_path!r})\n"
+        "torch.save({'pos': pos, 'neg': neg}, cfg['out_path'])\n"
     )
     try:
-        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=180)
+        proc = subprocess.run([sys.executable, "-c", script, cfg_path], capture_output=True, text=True, timeout=180)
         if proc.returncode != 0:
             raise RuntimeError(f"UMT5 GPU encode failed (rc={proc.returncode}):\n{proc.stderr[-1500:]}")
-        return torch.load(tmp_path, weights_only=False)
+        return torch.load(out_path, weights_only=False)
     finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+        for fp in (out_path, cfg_path):
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
 
 
 class StudioRuntime:
@@ -375,6 +432,11 @@ class StudioRuntime:
 
     def _release_all(self):
         import torch
+        if self._h3_ulysses is not None:
+            try:
+                self._h3_ulysses.close()
+            except Exception:
+                pass
         self._h3_single = None
         self._h3_vaes = None
         self._h3_ulysses = None
@@ -564,15 +626,16 @@ class StudioRuntime:
         from strata_dit_h3_e2e import save_mp4_av
 
         t_wall0 = time.perf_counter()
-        raw_prompt = req.get("prompt", "")
-        ref_cond_path = req.get("ref_cond_path")
-        first_frame_path = req.get("first_frame_path")
-        mode = req.get("mode", "ulysses_sage3")
+        raw_prompt = str(req.get("prompt", ""))[:4000]
+        if not raw_prompt.strip():
+            raise ValueError("Prompt must not be empty.")
+        first_frame_path = _validate_uploaded_image(req.get("first_frame_path"))
+        mode = req.get("mode", "dense")
         base_seed = int(req.get("seed", 2027))
-        steps = int(req.get("steps", 8))
-        width = int(req.get("width", 1344))
-        height = int(req.get("height", 768))
-        length = align_frame_count(int(req.get("length", 124)))
+        steps = max(2, min(30, int(req.get("steps", 8))))
+        width = max(256, min(1920, int(req.get("width", 1344))))
+        height = max(256, min(1088, int(req.get("height", 768))))
+        length = align_frame_count(max(5, min(362, int(req.get("length", 124)))))
         segments = max(1, min(8, int(req.get("segments", 1))))
         use_lora = bool(req.get("use_lora", True))
         decode_vae = bool(req.get("decode_vae", True))
@@ -590,7 +653,7 @@ class StudioRuntime:
         all_wf = None
         aud_sr = 44100
         next_keyframes = None
-        is_ulysses = mode in ("ulysses_sage3", "ulysses_int8")
+        is_ulysses = mode in ("ulysses_sage3", "ulysses_int8", "ulysses_int8_bf16")
 
         for seg_i in range(segments):
             seg_prompt = seg_prompts[seg_i]
@@ -599,10 +662,10 @@ class StudioRuntime:
             ff_hash = _sha256_file(seg_ff)
             seg_prefix = f"[Seg {seg_i+1}/{segments}] " if segments > 1 else ""
 
-            # 1. Text encode (cached by prompt + optional first frame; segments 2..N hit cache in 0.0s!)
+            # 1. Text encode (cached by prompt + optional verified first frame; segments 2..N hit cache in 0.0s!)
             key_raw = json.dumps({
                 "e": "h3_text", "p": seg_prompt, "ff": ff_hash,
-                "w": width, "h": height, "l": length, "ref": str(ref_cond_path or ""),
+                "w": width, "h": height, "l": length,
             }, sort_keys=True)
             cache_key = hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:24]
             last_cache_key = cache_key
@@ -612,26 +675,19 @@ class StudioRuntime:
             else:
                 self._set_job(stage=f"{seg_prefix}Encoding Prompt (Qwen3-VL-32B)...", progress_pct=int(100 * seg_i / segments) + 3, detail="Running Qwen3-VL on GPU 1")
                 t_te0 = time.perf_counter()
-                if ref_cond_path and seg_i == 0:
-                    cond_data = torch.load(Path(ref_cond_path), weights_only=False)
-                    cond = cond_data["cond"]
-                    width = int(cond_data.get("width", width))
-                    height = int(cond_data.get("height", height))
-                    length = int(cond_data.get("length", length))
-                else:
-                    if self.active_engine in ("h3_ulysses", "wan22"):
-                        self._release_all()
-                    elif self.active_engine == "h3_single" and self._h3_vaes is not None:
-                        self._h3_vaes[0].first_stage_model.to("cpu")
-                        self._h3_vaes[1].first_stage_model.to("cpu")
-                        with torch.cuda.device(self.peer_gpu):
-                            torch.cuda.empty_cache()
-                    cond_data = _encode_h3_prompt_subprocess(seg_prompt, width, height, length, gpu=self.peer_gpu, first_frame_path=seg_ff)
-                    cond = cond_data["cond"]
-                    if self.active_engine == "h3_single" and self._h3_vaes is not None:
-                        vae_dev = torch.device(f"cuda:{self.peer_gpu}")
-                        self._h3_vaes[0].first_stage_model.to(vae_dev)
-                        self._h3_vaes[1].first_stage_model.to(vae_dev)
+                if self.active_engine in ("h3_ulysses", "wan22"):
+                    self._release_all()
+                elif self.active_engine == "h3_single" and self._h3_vaes is not None:
+                    self._h3_vaes[0].first_stage_model.to("cpu")
+                    self._h3_vaes[1].first_stage_model.to("cpu")
+                    with torch.cuda.device(self.peer_gpu):
+                        torch.cuda.empty_cache()
+                cond_data = _encode_h3_prompt_subprocess(seg_prompt, width, height, length, gpu=self.peer_gpu, first_frame_path=seg_ff)
+                cond = cond_data["cond"]
+                if self.active_engine == "h3_single" and self._h3_vaes is not None:
+                    vae_dev = torch.device(f"cuda:{self.peer_gpu}")
+                    self._h3_vaes[0].first_stage_model.to(vae_dev)
+                    self._h3_vaes[1].first_stage_model.to(vae_dev)
                 total_te_s += time.perf_counter() - t_te0
                 text_cached = {
                     "text_raw": cond[0][0],
@@ -643,8 +699,8 @@ class StudioRuntime:
 
             # 2. Ensure DiT engine loaded
             if is_ulysses:
-                ab = "int8" if mode == "ulysses_int8" else "sage3"
-                cm = "fp8_all" if mode == "ulysses_int8" else "nvfp4_all"
+                ab = "int8" if mode in ("ulysses_int8", "ulysses_int8_bf16") else "sage3"
+                cm = "bf16_all" if mode == "ulysses_int8_bf16" else ("fp8_all" if mode == "ulysses_int8" else "nvfp4_all")
                 self._ensure_h3_ulysses(use_lora=use_lora, attn_backend=ab, comm_mode=cm)
                 eng = self._h3_ulysses
                 dit_dev = eng.devices[0]
@@ -824,7 +880,8 @@ class StudioRuntime:
             OUT_ROOT.mkdir(parents=True, exist_ok=True)
             slug = re.sub(r"[^a-zA-Z0-9]+", "_", seg_prompts[0][:24]).strip("_").lower() or "clip"
             seg_tag = f"_{segments}x" if segments > 1 else ""
-            out_path = Path(req.get("out_path") or (OUT_ROOT / f"h3_{mode}{seg_tag}_{slug}_s{base_seed}_{int(time.time())}.mp4"))
+            # Always write strictly inside OUT_ROOT (ignore any untrusted user out_path!)
+            out_path = OUT_ROOT / f"h3_{mode}{seg_tag}_{slug}_s{base_seed}_{int(time.time())}.mp4"
             out_path.parent.mkdir(parents=True, exist_ok=True)
             self._set_job(stage="Encoding H.264 NVENC + AAC Stereo...", progress_pct=97, detail=out_path.name)
             tm0 = time.perf_counter()
@@ -871,15 +928,16 @@ class StudioRuntime:
         from strata_dit_wan_e2e import save_mp4_video
 
         t_wall0 = time.perf_counter()
-        raw_prompt = req.get("prompt", "")
-        first_frame_path = req.get("first_frame_path")
-        ref_cond_path = req.get("ref_cond_path")
+        raw_prompt = str(req.get("prompt", ""))[:4000]
+        if not raw_prompt.strip():
+            raise ValueError("Prompt must not be empty.")
+        first_frame_path = _validate_uploaded_image(req.get("first_frame_path"))
         mode = req.get("mode", "sage3")
         base_seed = int(req.get("seed", 42))
-        steps = int(req.get("steps", 4))
-        width = int(req.get("width", 832))
-        height = int(req.get("height", 480))
-        length = int(req.get("length", 81))
+        steps = max(2, min(20, int(req.get("steps", 4))))
+        width = max(256, min(1280, int(req.get("width", 832))))
+        height = max(256, min(720, int(req.get("height", 480))))
+        length = max(17, min(121, int(req.get("length", 81))))
         segments = max(1, min(8, int(req.get("segments", 1))))
         decode_vae = bool(req.get("decode_vae", True))
         seg_prompts = _split_storyboard_prompts(raw_prompt, segments)
@@ -889,20 +947,14 @@ class StudioRuntime:
         any_cache_hit = False
         last_cache_key = ""
         for seg_i, sp in enumerate(seg_prompts):
-            if ref_cond_path and seg_i == 0:
-                continue
             tk = hashlib.sha256(json.dumps({"e": "wan22_txt", "p": sp}, sort_keys=True).encode()).hexdigest()[:24]
             if self.cache.get(tk) is None:
-                self._set_job(stage=f"Encoding Prompt (UMT5 GPU)...", progress_pct=4)
+                self._set_job(stage="Encoding Prompt (UMT5 GPU)...", progress_pct=4)
                 t_te0 = time.perf_counter()
                 if self.active_engine != "wan22":
                     self._release_all()
-                    enc = _encode_wan_prompt_subprocess(sp, gpu=self.peer_gpu)
-                    pos_txt, neg_txt = enc["pos"], enc["neg"]
-                else:
-                    # Wan 2.2 already resident on GPU 0/1: GPU 1 has ~6.5 GiB free; use aimdo subprocess on GPU 1
-                    enc = _encode_wan_prompt_subprocess(sp, gpu=self.peer_gpu)
-                    pos_txt, neg_txt = enc["pos"], enc["neg"]
+                enc = _encode_wan_prompt_subprocess(sp, gpu=self.peer_gpu)
+                pos_txt, neg_txt = enc["pos"], enc["neg"]
                 total_te_s += time.perf_counter() - t_te0
                 self.cache.put(tk, {"pos": pos_txt, "neg": neg_txt})
             else:
@@ -942,34 +994,23 @@ class StudioRuntime:
 
             txt_key = hashlib.sha256(json.dumps({"e": "wan22_txt", "p": seg_prompt}, sort_keys=True).encode()).hexdigest()[:24]
             last_cache_key = txt_key
-            if ref_cond_path and seg_i == 0:
-                cond_data = torch.load(Path(ref_cond_path), weights_only=False)
-                pos_txt = cond_data["pos"]
-                neg_txt = None
-                width = int(cond_data.get("width", width))
-                height = int(cond_data.get("height", height))
-                length = int(cond_data.get("length", length))
-            else:
-                tc = self.cache.get(txt_key)
-                pos_txt, neg_txt = tc["pos"], tc["neg"]
+            tc = self.cache.get(txt_key)
+            pos_txt, neg_txt = tc["pos"], tc["neg"]
 
-            # Build I2V concat_cond from uploaded image (seg 0) OR exact tail frame tensor (seg >= 1)!
-            if ref_cond_path and seg_i == 0:
-                pos = pos_txt
+            # Build I2V concat_cond from verified uploaded image (seg 0) OR exact tail frame tensor (seg >= 1)!
+            t_i2v0 = time.perf_counter()
+            if tail_frame_tensor is not None:
+                start_img = tail_frame_tensor
+            elif first_frame_path and Path(first_frame_path).exists():
+                im = Image.open(first_frame_path).convert("RGB").resize((width, height))
+                start_img = torch.from_numpy(np.array(im, dtype=np.float32) / 255.0).unsqueeze(0)
             else:
-                t_i2v0 = time.perf_counter()
-                if tail_frame_tensor is not None:
-                    start_img = tail_frame_tensor
-                elif first_frame_path and Path(first_frame_path).exists():
-                    im = Image.open(first_frame_path).convert("RGB").resize((width, height))
-                    start_img = torch.from_numpy(np.array(im, dtype=np.float32) / 255.0).unsqueeze(0)
-                else:
-                    from bench_baseline import make_test_image
-                    start_img = make_test_image(width, height)
-                with torch.inference_mode():
-                    torch.cuda.set_device(self.peer_gpu)
-                    pos, _neg, _lat = WanImageToVideo.execute(pos_txt, neg_txt, self._wan_vaes[1][1], width, height, length, 1, start_image=start_img)
-                total_te_s += time.perf_counter() - t_i2v0
+                from bench_baseline import make_test_image
+                start_img = make_test_image(width, height)
+            with torch.inference_mode():
+                torch.cuda.set_device(self.peer_gpu)
+                pos, _neg, _lat = WanImageToVideo.execute(pos_txt, neg_txt, self._wan_vaes[1][1], width, height, length, 1, start_image=start_img)
+            total_te_s += time.perf_counter() - t_i2v0
 
             c_img = lat_fmt.process_in(pos[0][1]["concat_latent_image"].float())
             c_mask = (1.0 - pos[0][1]["concat_mask"].float()).repeat(1, 4, 1, 1, 1)
@@ -1062,7 +1103,8 @@ class StudioRuntime:
             OUT_ROOT.mkdir(parents=True, exist_ok=True)
             slug = re.sub(r"[^a-zA-Z0-9]+", "_", seg_prompts[0][:24]).strip("_").lower() or "clip"
             seg_tag = f"_{segments}x" if segments > 1 else ""
-            out_path = Path(req.get("out_path") or (OUT_ROOT / f"wan22_{mode}{seg_tag}_{slug}_s{base_seed}_{int(time.time())}.mp4"))
+            # Always write strictly inside OUT_ROOT (ignore any untrusted user out_path!)
+            out_path = OUT_ROOT / f"wan22_{mode}{seg_tag}_{slug}_s{base_seed}_{int(time.time())}.mp4"
             out_path.parent.mkdir(parents=True, exist_ok=True)
             self._set_job(stage="Encoding H.264 NVENC MP4...", progress_pct=97, detail=out_path.name)
             tm0 = time.perf_counter()
@@ -1149,16 +1191,47 @@ def _list_gallery_clips() -> list[dict]:
     return clips[:60]
 
 
-def make_handler(runtime: StudioRuntime, started_ts: float, lan_url: str, default_engine: str):
+def make_handler(runtime: StudioRuntime, started_ts: float, lan_url: str, default_engine: str, auth_token: str):
     class Handler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, payload: dict):
             body = json.dumps(payload, indent=2).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def _check_auth(self, allow_query: bool = False) -> bool:
+            """Verify per-server secret token (header X-Strata-Token, or ?token= for media/GET)."""
+            if not auth_token:
+                return True
+            hdr_tok = (self.headers.get("X-Strata-Token") or "").strip()
+            if hdr_tok and hmac.compare_digest(hdr_tok, auth_token):
+                return True
+            if allow_query:
+                qs = parse_qs(urlparse(self.path).query)
+                qtok = (qs.get("token", [""])[0] or "").strip()
+                if qtok and hmac.compare_digest(qtok, auth_token):
+                    return True
+            self._send_json(401, {"error": "Unauthorized: missing or invalid X-Strata-Token."})
+            return False
+
+        def _check_same_origin(self) -> bool:
+            """Block cross-site CSRF POSTs from arbitrary websites."""
+            sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_site == "cross-site":
+                self._send_json(403, {"error": "Forbidden: cross-site request rejected."})
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                orig_host = urlparse(origin).netloc.lower()
+                req_host = (self.headers.get("Host") or "").strip().lower()
+                if not orig_host or orig_host != req_host:
+                    self._send_json(403, {"error": f"Forbidden: Origin '{orig_host}' does not match Host '{req_host}'."})
+                    return False
+            return True
 
         def _send_file_range(self, file_path: Path):
             if not file_path.exists() or not file_path.is_file():
@@ -1223,22 +1296,26 @@ def make_handler(runtime: StudioRuntime, started_ts: float, lan_url: str, defaul
             return out
 
         def do_OPTIONS(self):
-            self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            # Reject cross-origin preflights explicitly (same-origin only)
+            self.send_response(403)
             self.end_headers()
 
         def do_GET(self):
-            path = self.path.split("?", 1)[0]
+            path = urlparse(self.path).path
             if path in ("/", "/index.html"):
                 html = UI_HTML_PATH.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Length", str(len(html)))
                 self.end_headers()
                 self.wfile.write(html)
-            elif path == "/health":
+                return
+
+            if not self._check_auth(allow_query=True):
+                return
+
+            if path == "/health":
                 self._send_json(200, {
                     "status": "ready", "active_engine": runtime.active_engine or "idle",
                     "lan_url": lan_url, "loaded_s": runtime.loaded_s,
@@ -1268,8 +1345,15 @@ def make_handler(runtime: StudioRuntime, started_ts: float, lan_url: str, defaul
                 self._send_json(404, {"error": f"Unknown GET path {path}"})
 
         def do_POST(self):
-            path = self.path.split("?", 1)[0]
+            if not self._check_same_origin():
+                return
+            if not self._check_auth(allow_query=False):
+                return
+            path = urlparse(self.path).path
             n = int(self.headers.get("Content-Length", "0"))
+            if n > 32 * 1024 * 1024:
+                self._send_json(413, {"error": "Request body exceeds 32 MB limit."})
+                return
             raw = self.rfile.read(n) if n > 0 else b"{}"
             try:
                 body = json.loads(raw.decode("utf-8")) if raw else {}
@@ -1282,15 +1366,20 @@ def make_handler(runtime: StudioRuntime, started_ts: float, lan_url: str, defaul
                 self._send_json(202 if ok else 409, res)
             elif path == "/api/upload":
                 try:
-                    data_url = body.get("data_url", "")
-                    fname = re.sub(r"[^a-zA-Z0-9._-]+", "_", body.get("filename", "frame.png"))
+                    from PIL import Image
+                    data_url = str(body.get("data_url", ""))
                     if "," in data_url:
                         data_url = data_url.split(",", 1)[1]
-                    blob = base64.b64decode(data_url)
-                    UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
-                    dest = UPLOAD_ROOT / f"{int(time.time())}_{fname}"
-                    dest.write_bytes(blob)
-                    self._send_json(200, {"path": str(dest), "bytes": len(blob)})
+                    blob = base64.b64decode(data_url, validate=True)
+                    if len(blob) > 25 * 1024 * 1024:
+                        raise ValueError("Uploaded image exceeds 25 MB limit.")
+                    # Verify real image & re-encode cleanly as PNG (strips any embedded payloads)
+                    with Image.open(io.BytesIO(blob)) as im:
+                        rgb = im.convert("RGB")
+                        UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+                        dest = UPLOAD_ROOT / f"upload_{int(time.time())}_{secrets.token_hex(4)}.png"
+                        rgb.save(dest, format="PNG")
+                    self._send_json(200, {"path": str(dest), "bytes": dest.stat().st_size})
                 except Exception as e:
                     self._send_json(400, {"error": str(e)})
             elif path == "/generate":
@@ -1299,8 +1388,7 @@ def make_handler(runtime: StudioRuntime, started_ts: float, lan_url: str, defaul
                     res = runtime.generate(body)
                     self._send_json(200, res)
                 except Exception as e:
-                    import traceback
-                    self._send_json(500, {"error": str(e), "traceback": traceback.format_exc()})
+                    self._send_json(500, {"error": str(e)})
             elif path == "/cache/clear":
                 with runtime.lock:
                     runtime.cache.clear()
@@ -1318,11 +1406,12 @@ def main():
     ap = argparse.ArgumentParser(description="Strata-DiT LAN Web Studio & Persistent Server")
     ap.add_argument("--engine", choices=["h3", "wan22", "auto"], default="auto", help="Preload engine ('auto' = lazy on demand)")
     ap.add_argument("--gpu-plan", action="store_true", help="Print JSON VRAM pre-flight plan and exit (zero model load)")
-    ap.add_argument("--mode", default="ulysses_sage3", help="Mode for --gpu-plan budget estimate")
+    ap.add_argument("--mode", default="dense", help="Mode for --gpu-plan budget estimate")
     ap.add_argument("--dit-gpu", type=int, default=0)
     ap.add_argument("--peer-gpu", type=int, default=1)
-    ap.add_argument("--host", default="0.0.0.0", help="Bind address ('0.0.0.0' for LAN access)")
+    ap.add_argument("--host", default="127.0.0.1", help="Bind address ('127.0.0.1' local-only, '0.0.0.0' for LAN access)")
     ap.add_argument("--port", type=int, default=8195)
+    ap.add_argument("--token", default="", help="Access token (defaults to persistent random token in ~/.strata_dit_token)")
     ap.add_argument("--cache-size", type=int, default=32)
     ap.add_argument("--sdit-h3", default=str(SDIT_H3_DEFAULT))
     ap.add_argument("--sdit-wan-high", default=str(SDIT_WAN_HI_DEFAULT))
@@ -1335,6 +1424,7 @@ def main():
         print(json.dumps(plan, indent=2), flush=True)
         sys.exit(0 if plan["feasible"] else 2)
 
+    auth_token = _load_or_create_token(args.token)
     _setup_comfy_paths()
     started = time.perf_counter()
     preload = "none" if args.engine == "auto" else args.engine
@@ -1343,13 +1433,13 @@ def main():
         args.dit_gpu, args.peer_gpu, args.cache_size, preload_engine=preload,
     )
     lan_ip = get_lan_ip()
-    lan_url = f"http://{lan_ip}:{args.port}"
+    lan_url = f"http://{lan_ip}:{args.port}" if args.host == "0.0.0.0" else f"http://{args.host}:{args.port}"
     print(
-        f"[strata-dit-studio] READY | local: http://127.0.0.1:{args.port} | LAN: {lan_url} "
-        f"| preload={preload} (cache={args.cache_size})",
+        f"[strata-dit-studio] READY | local: http://127.0.0.1:{args.port}/?token={auth_token} | "
+        f"LAN: {lan_url}/?token={auth_token} | preload={preload} (cache={args.cache_size})",
         flush=True,
     )
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(runtime, started, lan_url, plan_eng))
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(runtime, started, lan_url, plan_eng, auth_token))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

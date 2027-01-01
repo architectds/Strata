@@ -72,11 +72,75 @@ class SditSlab:
             self.tensors[e["name"]] = view.reshape(sh) if sh else view.reshape(())
 
 
-def save_mp4_av(frames_bhwc, out_path: Path, fps: float = 24.0, audio=None, save_keyframes: bool = True):
-    """Write spec-compliant H.264 (NVENC preferred) + AAC .mp4 (plus optional 3 keyframe PNGs) via PyAV."""
-    import torch
+def _write_mp4_av_once(arr, out_path: Path, fps_int: int, codec: str, audio=None):
+    """Encode RGB24 frames (+ optional stereo audio) into a fresh MP4 container with explicit BT.709 color tags."""
     import numpy as np
     import av
+
+    container = av.open(str(out_path), mode="w")
+    try:
+        # IMPORTANT: All add_stream() calls MUST happen before the first container.mux() (MP4 header freeze)!
+        vstream = container.add_stream(codec, rate=fps_int)
+        vstream.width = int(arr.shape[2])
+        vstream.height = int(arr.shape[1])
+        vstream.pix_fmt = "yuv420p"
+        if codec == "h264_nvenc":
+            vstream.options = {"preset": "p4", "rc": "constqp", "qp": "18"}
+        else:
+            vstream.options = {"crf": "18", "preset": "fast"}
+        # Explicit BT.709 color metadata so players do not misinterpret as BT.601
+        vstream.codec_context.color_primaries = 1   # bt709
+        vstream.codec_context.color_trc = 1         # bt709
+        vstream.codec_context.colorspace = 1        # bt709
+        vstream.codec_context.color_range = 1       # mpeg / tv limited range
+        v_tb = Fraction(1, fps_int)
+        vstream.time_base = v_tb
+
+        astream = None
+        wf = None
+        sr = 44100
+        layout_name = "stereo"
+        a_tb = Fraction(1, sr)
+        if audio is not None and "waveform" in audio:
+            wf = audio["waveform"][0].float().cpu().numpy()  # [C, L]
+            sr = int(audio["sample_rate"])
+            layout_name = "stereo" if wf.shape[0] == 2 else "mono"
+            astream = container.add_stream("aac", rate=sr)
+            astream.layout = layout_name
+            a_tb = Fraction(1, sr)
+            astream.time_base = a_tb
+
+        for fi, frame in enumerate(arr):
+            vf = av.VideoFrame.from_ndarray(frame, format="rgb24")
+            vf.pts = fi
+            vf.time_base = v_tb
+            for pkt in vstream.encode(vf):
+                container.mux(pkt)
+        for pkt in vstream.encode():
+            container.mux(pkt)
+
+        if astream is not None and wf is not None:
+            frame_sz = astream.codec_context.frame_size or 1024
+            total_samples = wf.shape[1]
+            for pos in range(0, total_samples, frame_sz):
+                chunk = np.ascontiguousarray(wf[:, pos:pos + frame_sz], dtype=np.float32)
+                if chunk.shape[1] == 0:
+                    continue
+                af = av.AudioFrame.from_ndarray(chunk, format="fltp", layout=layout_name)
+                af.sample_rate = sr
+                af.pts = pos
+                af.time_base = a_tb
+                for pkt in astream.encode(af):
+                    container.mux(pkt)
+            for pkt in astream.encode():
+                container.mux(pkt)
+    finally:
+        container.close()
+
+
+def save_mp4_av(frames_bhwc, out_path: Path, fps: float = 24.0, audio=None, save_keyframes: bool = True):
+    """Write spec-compliant BT.709 H.264 (NVENC with clean fresh-container libx264 fallback) + AAC .mp4 via PyAV."""
+    import torch
 
     if frames_bhwc.ndim == 5:
         frames_bhwc = frames_bhwc.reshape(-1, frames_bhwc.shape[-3], frames_bhwc.shape[-2], frames_bhwc.shape[-1])
@@ -87,63 +151,16 @@ def save_mp4_av(frames_bhwc, out_path: Path, fps: float = 24.0, audio=None, save
             Image.fromarray(arr[idx]).save(out_path.with_name(f"{out_path.stem}_{tag}.png"))
 
     fps_int = int(round(fps))
-    container = av.open(str(out_path), mode="w")
-    # IMPORTANT: All add_stream() calls MUST happen before the first container.mux() (MP4 header freeze)!
-    # Prefer Blackwell hardware NVENC (3.1s -> 0.79s), with automatic fallback to libx264.
     try:
-        vstream = container.add_stream("h264_nvenc", rate=fps_int)
-        vstream.width = int(arr.shape[2])
-        vstream.height = int(arr.shape[1])
-        vstream.pix_fmt = "yuv420p"
-        vstream.options = {"preset": "p4", "rc": "constqp", "qp": "18"}
+        _write_mp4_av_once(arr, out_path, fps_int, "h264_nvenc", audio=audio)
     except Exception:
-        vstream = container.add_stream("h264", rate=fps_int)
-        vstream.width = int(arr.shape[2])
-        vstream.height = int(arr.shape[1])
-        vstream.pix_fmt = "yuv420p"
-        vstream.options = {"crf": "18", "preset": "fast"}
-    v_tb = Fraction(1, fps_int)
-    vstream.time_base = v_tb
-
-    astream = None
-    wf = None
-    sr = 44100
-    layout_name = "stereo"
-    a_tb = Fraction(1, sr)
-    if audio is not None and "waveform" in audio:
-        wf = audio["waveform"][0].float().cpu().numpy()  # [C, L]
-        sr = int(audio["sample_rate"])
-        layout_name = "stereo" if wf.shape[0] == 2 else "mono"
-        astream = container.add_stream("aac", rate=sr)
-        astream.layout = layout_name
-        a_tb = Fraction(1, sr)
-        astream.time_base = a_tb
-
-    for fi, frame in enumerate(arr):
-        vf = av.VideoFrame.from_ndarray(frame, format="rgb24")
-        vf.pts = fi
-        vf.time_base = v_tb
-        for pkt in vstream.encode(vf):
-            container.mux(pkt)
-    for pkt in vstream.encode():
-        container.mux(pkt)
-
-    if astream is not None and wf is not None:
-        frame_sz = astream.codec_context.frame_size or 1024
-        total_samples = wf.shape[1]
-        for pos in range(0, total_samples, frame_sz):
-            chunk = np.ascontiguousarray(wf[:, pos:pos + frame_sz], dtype=np.float32)
-            if chunk.shape[1] == 0:
-                continue
-            af = av.AudioFrame.from_ndarray(chunk, format="fltp", layout=layout_name)
-            af.sample_rate = sr
-            af.pts = pos
-            af.time_base = a_tb
-            for pkt in astream.encode(af):
-                container.mux(pkt)
-        for pkt in astream.encode():
-            container.mux(pkt)
-    container.close()
+        # Clean retry on a brand-new container using software libx264 if NVENC fails at init OR encode time
+        try:
+            if out_path.exists():
+                out_path.unlink()
+        except OSError:
+            pass
+        _write_mp4_av_once(arr, out_path, fps_int, "h264", audio=audio)
     return out_path
 
 

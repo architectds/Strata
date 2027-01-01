@@ -194,9 +194,27 @@
     background: rgba(255, 92, 108, 0.12); border: 1px solid rgba(255, 92, 108, 0.45);
     color: #ffb3ba; font-size: 12px; display: none; white-space: pre-wrap;
   }
+  .auth-modal {
+    position: fixed; inset: 0; background: rgba(6, 8, 12, 0.88); backdrop-filter: blur(8px);
+    display: none; place-items: center; z-index: 99; padding: 20px;
+  }
+  .auth-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 24px; max-width: 420px; width: 100%;
+  }
 </style>
 </head>
 <body>
+<div class="auth-modal" id="authModal">
+  <div class="auth-card">
+    <h2 style="margin:0 0 8px; color:var(--text); text-transform:none; font-size:17px;">Strata-DiT Studio Access Token</h2>
+    <p style="margin:0 0 14px; color:var(--muted); font-size:13px; line-height:1.45;">
+      Enter the server access token printed on startup (or open the full <code>/?token=...</code> link).
+    </p>
+    <input type="text" id="tokenInput" placeholder="Paste access token..." />
+    <button class="btn" onclick="saveToken()">Unlock Studio</button>
+  </div>
+</div>
 <header>
   <div class="brand">
     <div class="logo">S</div>
@@ -328,11 +346,11 @@
 const ENGINE_CFG = {
   h3: {
     modes: [
-      { id: "ulysses_sage3", label: "2-GPU Full Dense Fast (NVFP4 Ulysses + Sage3, DynScale · ~13.9s/s) ★" },
-      { id: "ulysses_int8", label: "2-GPU Ultra-Clean Dense (FP8 Ulysses + INT8 Attn · Zero Ghosting)" },
-      { id: "dense", label: "1-GPU Ultra-Clean Dense (INT8 Attn Reference)" },
-      { id: "sage3", label: "1-GPU Full Dense (SageAttention3 FP4)" },
-      { id: "spark20", label: "1-GPU Fast Spark 20% (~13s/s)" },
+      { id: "dense", label: "1-GPU Production Dense (INT8 Attn · ~22.3s/s resident, Sharpest) ★" },
+      { id: "ulysses_int8", label: "2-GPU Ulysses Dense (FP8 Comm + INT8 Attn · ~20.8s/s incl. reload)" },
+      { id: "ulysses_sage3", label: "2-GPU Fast Preview (NVFP4 Ulysses + Sage3 · ~15.5s/s incl. reload)" },
+      { id: "sage3", label: "1-GPU Sage3 Dense (FP4 Attn · ~17.9s/s resident)" },
+      { id: "spark20", label: "1-GPU Fast Spark 20% (~13s/s resident, sparse approx.)" },
     ],
     res: [
       { label: "1344×768 · 5.17s (124f, 24fps)", w: 1344, h: 768, l: 124 },
@@ -371,6 +389,51 @@ const ENGINE_CFG = {
 let currentEngine = "h3";
 let uploadedImagePath = null;
 let lastCompletedJobId = null;
+let authToken = "";
+
+(function initToken() {
+  const sp = new URLSearchParams(window.location.search);
+  const urlTok = sp.get("token");
+  if (urlTok) {
+    localStorage.setItem("strata_dit_token", urlTok);
+    authToken = urlTok;
+    sp.delete("token");
+    const clean = window.location.pathname + (sp.toString() ? "?" + sp.toString() : "");
+    window.history.replaceState({}, "", clean);
+  } else {
+    authToken = localStorage.getItem("strata_dit_token") || "";
+  }
+})();
+
+function saveToken() {
+  const v = document.getElementById("tokenInput").value.trim();
+  if (!v) return;
+  localStorage.setItem("strata_dit_token", v);
+  authToken = v;
+  document.getElementById("authModal").style.display = "none";
+  refreshGallery();
+  pollStatus();
+}
+
+function authHeaders(extra) {
+  return Object.assign({}, extra || {}, authToken ? { "X-Strata-Token": authToken } : {});
+}
+
+function mediaAuthUrl(url) {
+  if (!url) return url;
+  if (!authToken) return url;
+  return url + (url.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(authToken);
+}
+
+async function apiFetch(url, opts) {
+  const o = Object.assign({}, opts || {});
+  o.headers = authHeaders(o.headers);
+  const res = await fetch(url, o);
+  if (res.status === 401) {
+    document.getElementById("authModal").style.display = "grid";
+  }
+  return res;
+}
 
 function selectEngine(eng) {
   currentEngine = eng;
@@ -418,7 +481,7 @@ async function uploadFile(file) {
   const reader = new FileReader();
   reader.onload = async () => {
     const dataUrl = reader.result;
-    const res = await fetch("/api/upload", {
+    const res = await apiFetch("/api/upload", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ filename: file.name, data_url: dataUrl })
@@ -469,7 +532,7 @@ async function startGenerate() {
   }
   document.getElementById("genBtn").disabled = true;
   try {
-    const res = await fetch("/api/generate", {
+    const res = await apiFetch("/api/generate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -490,11 +553,12 @@ async function startGenerate() {
 }
 
 function playClip(url, title, meta) {
+  const authedUrl = mediaAuthUrl(url);
   document.getElementById("nowPlayingTitle").textContent = title || "Preview Theater";
   document.getElementById("playerWrap").innerHTML =
-    `<video src="${url}" controls autoplay loop playsinline></video>`;
+    `<video src="${authedUrl}" controls autoplay loop playsinline></video>`;
   const dl = document.getElementById("downloadBtn");
-  dl.href = url;
+  dl.href = authedUrl;
   dl.style.display = "inline-flex";
   const sb = document.getElementById("statsBar");
   if (meta && meta.timings) {
@@ -516,7 +580,8 @@ function playClip(url, title, meta) {
 
 async function refreshGallery() {
   try {
-    const res = await fetch("/api/gallery");
+    const res = await apiFetch("/api/gallery");
+    if (!res.ok) return;
     const j = await res.json();
     const items = j.clips || [];
     document.getElementById("galleryCount").textContent = `${items.length} clip${items.length === 1 ? "" : "s"}`;
@@ -524,8 +589,8 @@ async function refreshGallery() {
     grid.innerHTML = items.map((c, idx) => `
       <div class="g-item" onclick='playClip(${JSON.stringify(c.url)}, ${JSON.stringify(c.name)}, null)'>
         ${c.thumb_url
-          ? `<img class="g-thumb" src="${c.thumb_url}" loading="lazy" />`
-          : `<video class="g-thumb" src="${c.url}#t=1.0" muted preload="metadata"></video>`}
+          ? `<img class="g-thumb" src="${mediaAuthUrl(c.thumb_url)}" loading="lazy" />`
+          : `<video class="g-thumb" src="${mediaAuthUrl(c.url)}#t=1.0" muted preload="metadata"></video>`}
         <div class="g-info">
           <div class="g-name" title="${c.name}">${c.name}</div>
           <div class="g-sub"><span>${c.size_mb} MB</span><span>${c.mtime_str}</span></div>
@@ -548,7 +613,8 @@ function fmtGpu(el, idx, g) {
 
 async function pollStatus() {
   try {
-    const res = await fetch("/api/status");
+    const res = await apiFetch("/api/status");
+    if (!res.ok) return;
     const s = await res.json();
     const dot = document.getElementById("statusDot");
     const st = document.getElementById("statusText");

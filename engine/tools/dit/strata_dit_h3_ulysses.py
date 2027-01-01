@@ -115,6 +115,18 @@ class DualGpuUlyssesH3:
         self._rope_cache_id = None
         self._ropes = None
 
+    def close(self):
+        """Explicitly shut down worker pool and drop all GPU/pinned references for guaranteed VRAM release."""
+        if getattr(self, "_pool", None) is not None:
+            self._pool.shutdown(wait=True, cancel_futures=True)
+            self._pool = None
+        self._bufs = None
+        self._ropes = None
+        self._rope_cache_id = None
+        self.models = ()
+        self.m0 = None
+        self.m1 = None
+
     def reset_sampling_state(self):
         self.m0.reset_sampling_state()
         self.m1.reset_sampling_state()
@@ -167,6 +179,8 @@ class DualGpuUlyssesH3:
                     ("nvfp4", sp["qx_nbytes"], sp["bs_nbytes"]),
                     ("fp8", sp["fp8_nbytes"], 0),
                 ]
+            elif self.comm_mode == "bf16_all":
+                parts = [("bf16", sp["fp8_nbytes"] * 2, 0)] * 3
             else:  # fp8_all
                 parts = [("fp8", sp["fp8_nbytes"], 0)] * 3
             off = 16  # 3x f32 scales at [0:12]
@@ -179,6 +193,8 @@ class DualGpuUlyssesH3:
         def out_spec(sp):
             if self.comm_mode == "nvfp4_all":
                 kind, nb1, nb2 = "nvfp4", sp["qx_nbytes"], sp["bs_nbytes"]
+            elif self.comm_mode == "bf16_all":
+                kind, nb1, nb2 = "bf16", sp["fp8_nbytes"] * 2, 0
             else:
                 kind, nb1, nb2 = "fp8", sp["fp8_nbytes"], 0
             return 16 + nb1 + nb2, (kind, 16, nb1, 16 + nb1, nb2)
@@ -236,7 +252,7 @@ class DualGpuUlyssesH3:
 
     @staticmethod
     def _pack_tensor_into(t_3d, buf_u8, scale_slot: int, entry, sp):
-        """Pack [Hc, S_half, 128] BF16 tensor into flat uint8 GPU buffer (NVFP4 or FP8)."""
+        """Pack [Hc, S_half, 128] BF16 tensor into flat uint8 GPU buffer (NVFP4, FP8, or lossless BF16)."""
         import torch
         import comfy_kitchen as ck
         kind, off1, nb1, off2, nb2 = entry
@@ -248,6 +264,8 @@ class DualGpuUlyssesH3:
             buf_u8[scale_slot * 4:(scale_slot + 1) * 4].view(torch.float32).copy_(sc.view(1))
             buf_u8[off1:off1 + nb1].copy_(qx.reshape(-1))
             buf_u8[off2:off2 + nb2].copy_(bs.view(torch.uint8).reshape(-1))
+        elif kind == "bf16":
+            buf_u8[off1:off1 + nb1].copy_(x2.contiguous().view(torch.uint8).reshape(-1))
         else:
             sc = (x2.abs().amax() / 400.0).to(torch.float32).clamp(min=1e-12)
             q8 = (x2 / sc.to(x2.dtype)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
@@ -260,6 +278,8 @@ class DualGpuUlyssesH3:
         import torch
         import comfy_kitchen as ck
         kind, off1, nb1, off2, nb2 = entry
+        if kind == "bf16":
+            return buf_u8[off1:off1 + nb1].view(torch.bfloat16).view(hc, sp["s_loc"], d).clone()
         sc = buf_u8[scale_slot * 4:(scale_slot + 1) * 4].view(torch.float32)[0]
         if kind == "nvfp4":
             qx = buf_u8[off1:off1 + nb1].view(sp["qx_shape"])
@@ -311,15 +331,28 @@ class DualGpuUlyssesH3:
 
         lsegs_pair = [clip_segs(0, s0), clip_segs(s0, seq_len)]
 
-        bar_qkv_d2h = [threading.Barrier(2) for _ in range(nc)]
-        bar_out_d2h = [threading.Barrier(2) for _ in range(nc)]
-        bar_block_end = threading.Barrier(2)
+        bar_qkv_d2h = [threading.Barrier(2, timeout=60.0) for _ in range(nc)]
+        bar_out_d2h = [threading.Barrier(2, timeout=60.0) for _ in range(nc)]
+        bar_block_end = threading.Barrier(2, timeout=60.0)
+        all_barriers = bar_qkv_d2h + bar_out_d2h + [bar_block_end]
         results = [None, None]
         prof_times = [{}, {}]
 
+        def _abort_all():
+            for br in all_barriers:
+                try:
+                    br.abort()
+                except Exception:
+                    pass
+
         def worker(rank: int):
-            with torch.inference_mode():
-                _worker_body(rank)
+            try:
+                with torch.inference_mode():
+                    _worker_body(rank)
+            except BaseException:
+                # Immediately break peer barriers so the other GPU never hangs forever!
+                _abort_all()
+                raise
 
         def _worker_body(rank: int):
             torch.cuda.set_device(self.devices[rank])
@@ -516,8 +549,16 @@ class DualGpuUlyssesH3:
 
         f0 = self._pool.submit(worker, 0)
         f1 = self._pool.submit(worker, 1)
-        f0.result()
-        f1.result()
+        err = None
+        for fut in (f0, f1):
+            try:
+                fut.result()
+            except BaseException as e:
+                _abort_all()
+                if err is None or isinstance(err, threading.BrokenBarrierError):
+                    err = e
+        if err is not None:
+            raise err
 
         if profile:
             for r in (0, 1):
@@ -650,7 +691,7 @@ def main():
     ap.add_argument("--ref-dir", default=str(BENCH_ROOT / "h3_dense"))
     ap.add_argument("--sage3-ref-dir", default=str(BENCH_ROOT / "strata_h3_H7_sage3"))
     ap.add_argument("--out-name", default="strata_h3_H8_ul_nvfp4all")
-    ap.add_argument("--comm-mode", choices=["nvfp4_qk_fp8_v", "nvfp4_all", "fp8_all"], default="nvfp4_all")
+    ap.add_argument("--comm-mode", choices=["nvfp4_qk_fp8_v", "nvfp4_all", "fp8_all", "bf16_all"], default="nvfp4_all")
     ap.add_argument("--attn-backend", choices=["sage3", "int8"], default="sage3")
     ap.add_argument("--chunks", type=int, default=7, help="Head chunks per GPU (divides 28: 7->4h, 4->7h, 2->14h)")
     ap.add_argument("--steps", type=int, default=8)
