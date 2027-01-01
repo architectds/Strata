@@ -535,12 +535,13 @@ class DualGpuUlyssesH3:
         return h_out
 
     def forward_step(self, video_x, audio_x, sigma_val: float, text_refined, text_tags,
-                     layout, rope_freqs, step_idx: int, profile: bool = False):
+                     layout, rope_freqs, step_idx: int, profile: bool = False,
+                     cond_video_rows=None, cond_audio_rows=None):
         import torch
         import torch.nn.functional as F
         from comfy.ldm.minimax.model import (
             patchify_video, unpatchify_video, pack_audio, unpack_audio,
-            time_shift_sigma, SEG_TAG, _tag_runs,
+            time_shift_sigma, SEG_TAG, _tag_runs, VISUAL_COND_TIMESTEP, AUDIO_COND_TIMESTEP,
         )
 
         g = self.m0.g
@@ -553,8 +554,12 @@ class DualGpuUlyssesH3:
         t_v = 1.0 - sigma_v
         t_a = 1.0 - sigma_a
 
-        seg_t = {"text": t_v, "video": t_v, "audio": t_a}
-        unique_t = sorted({t_v, t_a})
+        seg_t = {
+            "text": t_v, "video": t_v, "audio": t_a,
+            "cond": max(t_v, VISUAL_COND_TIMESTEP), "ref_img": max(t_v, VISUAL_COND_TIMESTEP),
+            "cond_audio": max(t_a, AUDIO_COND_TIMESTEP), "ref_audio": max(t_a, AUDIO_COND_TIMESTEP),
+        }
+        unique_t = sorted({t_v, t_a} | {seg_t[k] for _, _, k in layout.segments})
         t_row = {t: i for i, t in enumerate(unique_t)}
 
         mod_segments = []
@@ -569,9 +574,18 @@ class DualGpuUlyssesH3:
         aa, ab, _ = next(s for s in layout.segments if s[2] == "audio")
 
         video_rows = patchify_video(video_x.float(), (1, 2, 2))
-        video_emb = F.linear(video_rows, g["video_patch_proj.weight"], g["video_patch_proj.bias"]).to(torch.bfloat16)
+        if cond_video_rows is not None:
+            all_video_rows = torch.cat([cond_video_rows.to(dev, dtype=torch.float32), video_rows], dim=0)
+        else:
+            all_video_rows = video_rows
+        video_emb = F.linear(all_video_rows, g["video_patch_proj.weight"], g["video_patch_proj.bias"]).to(torch.bfloat16)
+
         audio_rows = pack_audio(audio_in.float())
-        audio_emb = F.linear(audio_rows, g["audio_patch_proj.weight"], g["audio_patch_proj.bias"]).to(torch.bfloat16)
+        if cond_audio_rows is not None:
+            all_audio_rows = torch.cat([cond_audio_rows.to(dev, dtype=torch.float32), audio_rows], dim=0)
+        else:
+            all_audio_rows = audio_rows
+        audio_emb = F.linear(all_audio_rows, g["audio_patch_proj.weight"], g["audio_patch_proj.bias"]).to(torch.bfloat16)
 
         h = torch.empty((layout.seq_len, self.hidden), dtype=torch.bfloat16, device=dev)
         voff = aoff = 0
@@ -585,7 +599,7 @@ class DualGpuUlyssesH3:
             else:
                 h[a:b] = audio_emb[aoff:aoff + n]
                 aoff += n
-        del video_rows, video_emb, audio_rows, audio_emb
+        del video_rows, all_video_rows, video_emb, audio_rows, all_audio_rows, audio_emb
 
         t_vals = torch.tensor(unique_t, dtype=torch.float32, device=dev)
         tbl = g["adaln_t_table"]

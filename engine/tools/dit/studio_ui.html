@@ -228,7 +228,7 @@
       </button>
     </div>
 
-    <label for="prompt">Prompt</label>
+    <label for="prompt">Prompt <span style="font-weight:400;opacity:0.75">(use a line with <code>---</code> to split multi-segment storyboard prompts)</span></label>
     <textarea id="prompt" placeholder="Describe your scene, camera motion, lighting, and audio..."></textarea>
     <div class="presets" id="presetBar"></div>
 
@@ -247,16 +247,26 @@
 
     <div class="grid2">
       <div>
-        <label for="resSelect">Resolution & Length</label>
+        <label for="resSelect">Per-Segment Resolution & Length</label>
         <select id="resSelect"></select>
       </div>
+      <div>
+        <label for="segSelect">Auto Continuation (Long Video)</label>
+        <select id="segSelect">
+          <option value="1" selected>1 Segment (~5s)</option>
+          <option value="2">2 Segments (~10s, seamless chain)</option>
+          <option value="3">3 Segments (~15s, seamless chain)</option>
+          <option value="4">4 Segments (~20s, seamless chain)</option>
+          <option value="6">6 Segments (~30s, seamless chain)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="grid3">
       <div>
         <label for="stepsInput">Steps</label>
         <input type="number" id="stepsInput" min="2" max="20" value="8" />
       </div>
-    </div>
-
-    <div class="grid2">
       <div>
         <label for="seedInput">Seed</label>
         <div class="seed-row">
@@ -265,10 +275,10 @@
         </div>
       </div>
       <div id="loraWrap">
-        <label for="loraSelect">Turbo v4 LoRA (Exact BF16)</label>
+        <label for="loraSelect">Turbo v4 LoRA</label>
         <select id="loraSelect">
-          <option value="true" selected>Enabled (Recommended)</option>
-          <option value="false">Disabled</option>
+          <option value="true" selected>Exact BF16</option>
+          <option value="false">Off</option>
         </select>
       </div>
     </div>
@@ -328,6 +338,7 @@ const ENGINE_CFG = {
       { label: "1344×768 · 5.17s (124f, 24fps)", w: 1344, h: 768, l: 124 },
       { label: "1344×768 · 3.04s (73f, Fast Preview)", w: 1344, h: 768, l: 73 },
       { label: "1024×576 · 5.17s (124f, 24fps)", w: 1024, h: 576, l: 124 },
+      { label: "1024×576 · 10.1s (243f, Single-Pass 10s!)", w: 1024, h: 576, l: 243 },
     ],
     steps: 8,
     presets: [
@@ -372,9 +383,10 @@ function selectEngine(eng) {
   rSel.innerHTML = cfg.res.map((r, i) => `<option value="${i}">${r.label}</option>`).join("");
   document.getElementById("stepsInput").value = cfg.steps;
   document.getElementById("loraWrap").style.display = eng === "h3" ? "block" : "none";
-  document.getElementById("imageSection").style.display = eng === "wan22" ? "block" : "none";
-  document.getElementById("imageLabel").textContent =
-    "First Frame Image (drop your image for Wan 2.2 I2V, or leave blank for built-in ocean test frame)";
+  document.getElementById("imageSection").style.display = "block";
+  document.getElementById("imageLabel").textContent = eng === "h3"
+    ? "Optional First Frame Image (H3 FL2VA I2V — leave blank for Text-to-Video+Audio)"
+    : "First Frame Image (drop your image for Wan 2.2 I2V, or leave blank for built-in ocean test frame)";
   const pBar = document.getElementById("presetBar");
   pBar.innerHTML = cfg.presets.map((p, idx) =>
     `<button class="chip" type="button" onclick="applyPreset(${idx})">${p.name}</button>`
@@ -444,6 +456,7 @@ async function startGenerate() {
     mode: document.getElementById("modeSelect").value,
     prompt: document.getElementById("prompt").value.trim(),
     width: r.w, height: r.h, length: r.l,
+    segments: parseInt(document.getElementById("segSelect").value, 10) || 1,
     steps: parseInt(document.getElementById("stepsInput").value, 10) || cfg.steps,
     seed: parseInt(document.getElementById("seedInput").value, 10) || 42,
     use_lora: document.getElementById("loraSelect").value === "true",
