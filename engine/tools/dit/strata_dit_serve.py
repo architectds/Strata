@@ -351,7 +351,7 @@ class StudioRuntime:
         eng = StrataH3Engine(
             self.sdit_h3, dit_gpu=self.dit_gpu, refiner_gpu=self.peer_gpu,
             attn_mode="sage3", topk_ratio=0.20, producer_chunk=8192,
-            fused_rms_adaln=True, static_scales=True, use_lora=True,
+            fused_rms_adaln=True, static_scales=False, use_lora=True,
         )
         vae_dev = torch.device(f"cuda:{self.peer_gpu}")
         v_vae = nodes.VAELoader().load_vae("minimax_h3_video_vae_int8_convrot.safetensors")[0]
@@ -362,18 +362,23 @@ class StudioRuntime:
         self._h3_vaes = (v_vae, a_vae)
         self.active_engine = "h3_single"
 
-    def _ensure_h3_ulysses(self, use_lora: bool = True):
+    def _ensure_h3_ulysses(self, use_lora: bool = True, attn_backend: str = "sage3", comm_mode: str = "nvfp4_all"):
         from strata_dit_h3_ulysses import DualGpuUlyssesH3
         if self.active_engine == "h3_ulysses" and self._h3_ulysses is not None:
             self._h3_ulysses.use_lora = use_lora
             self._h3_ulysses.m0.use_lora = use_lora
             self._h3_ulysses.m1.use_lora = use_lora
+            self._h3_ulysses.attn_backend = attn_backend
+            if self._h3_ulysses.comm_mode != comm_mode:
+                self._h3_ulysses.comm_mode = comm_mode
+                self._h3_ulysses._bufs = None
             return
         self._release_all()
-        self._set_job(stage="Loading MiniMax H3 (2-GPU NVFP4 Ulysses)...", progress_pct=12)
+        self._set_job(stage=f"Loading MiniMax H3 (2-GPU Ulysses {attn_backend})...", progress_pct=12)
         self._h3_ulysses = DualGpuUlyssesH3(
-            self.sdit_h3, comm_mode="nvfp4_all", num_chunks=7,
-            fused_rms_adaln=True, static_scales=True, use_lora=use_lora,
+            self.sdit_h3, comm_mode=comm_mode, num_chunks=7,
+            fused_rms_adaln=True, static_scales=False, use_lora=use_lora,
+            attn_backend=attn_backend,
         )
         self.active_engine = "h3_ulysses"
 
@@ -522,9 +527,11 @@ class StudioRuntime:
             cond = None
 
         # 2. Prepare engine (Ulysses 2-GPU Full Dense OR Single-GPU)
-        is_ulysses = (mode == "ulysses_sage3")
+        is_ulysses = mode in ("ulysses_sage3", "ulysses_int8")
         if is_ulysses:
-            self._ensure_h3_ulysses(use_lora=use_lora)
+            ab = "int8" if mode == "ulysses_int8" else "sage3"
+            cm = "fp8_all" if mode == "ulysses_int8" else "nvfp4_all"
+            self._ensure_h3_ulysses(use_lora=use_lora, attn_backend=ab, comm_mode=cm)
             eng = self._h3_ulysses
             dit_dev = eng.devices[0]
             inv_freq = eng.m0.g["rope.inv_freq"]

@@ -318,10 +318,11 @@
 const ENGINE_CFG = {
   h3: {
     modes: [
-      { id: "ulysses_sage3", label: "2-GPU Full Dense (NVFP4 Ulysses + Sage3 · ~13s/s) ★" },
-      { id: "sage3", label: "1-GPU Full Dense (SageAttention3 FP4 · ~18.3s/s)" },
-      { id: "hybrid", label: "1-GPU Hybrid (Steps 1-2 Dense + Spark 20%)" },
-      { id: "spark20", label: "1-GPU Fast Spark 20% (~13s/s, GPU 1 resident)" },
+      { id: "ulysses_sage3", label: "2-GPU Full Dense Fast (NVFP4 Ulysses + Sage3, DynScale · ~13.9s/s) ★" },
+      { id: "ulysses_int8", label: "2-GPU Ultra-Clean Dense (FP8 Ulysses + INT8 Attn · Zero Ghosting)" },
+      { id: "dense", label: "1-GPU Ultra-Clean Dense (INT8 Attn Reference)" },
+      { id: "sage3", label: "1-GPU Full Dense (SageAttention3 FP4)" },
+      { id: "spark20", label: "1-GPU Fast Spark 20% (~13s/s)" },
     ],
     res: [
       { label: "1344×768 · 5.17s (124f, 24fps)", w: 1344, h: 768, l: 124 },

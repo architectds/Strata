@@ -65,8 +65,9 @@ def _nvfp4_byte_layout(rows: int, cols: int) -> tuple[int, int, int, int]:
 class DualGpuUlyssesH3:
     """2-GPU Sequence-Parallel + 7-Chunk Pipelined NVFP4/FP8 Ulysses H3 Engine."""
 
-    def __init__(self, sdit_path: Path, comm_mode: str = "nvfp4_qk_fp8_v", num_chunks: int = 7,
-                 fused_rms_adaln: bool = True, static_scales: bool = True, use_lora: bool = True):
+    def __init__(self, sdit_path: Path, comm_mode: str = "nvfp4_all", num_chunks: int = 7,
+                 fused_rms_adaln: bool = True, static_scales: bool = False, use_lora: bool = True,
+                 attn_backend: str = "sage3"):
         import torch
 
         assert torch.cuda.device_count() >= 2, "Requires 2 Blackwell GPUs"
@@ -75,6 +76,7 @@ class DualGpuUlyssesH3:
         self.num_chunks = num_chunks
         self.hc = 28 // num_chunks
         self.use_lora = use_lora
+        self.attn_backend = attn_backend
 
         t0 = time.perf_counter()
         with concurrent.futures.ThreadPoolExecutor(2) as ex:
@@ -434,10 +436,13 @@ class DualGpuUlyssesH3:
                         del rq, rk, rv
                         ev_slot_free[slot] = comp_s.record_event()
 
-                        # Blackwell sm_120a FP4 Full Dense Attention on 4 heads x 37,751 tokens!
-                        oc = sageattn3_blackwell(
-                            full[0:1], full[1:2], full[2:3], is_causal=False, per_block_mean=False
-                        )[0]  # [Hc, S, 128]
+                        # Full Dense Attention on 4 heads x S tokens (sage3 FP4 OR ultra-clean int8!)
+                        if self.attn_backend == "int8":
+                            oc = ck.int8_attention(full[0:1], full[1:2], full[2:3])[0]
+                        else:
+                            oc = sageattn3_blackwell(
+                                full[0:1], full[1:2], full[2:3], is_causal=False, per_block_mean=False
+                            )[0]  # [Hc, S, 128]
                         if rank == 0:
                             attn_local[ho:heo].copy_(oc[:, :s0])
                             peer_o = oc[:, s0:]
@@ -632,12 +637,14 @@ def main():
     ap.add_argument("--sage3-ref-dir", default=str(BENCH_ROOT / "strata_h3_H7_sage3"))
     ap.add_argument("--out-name", default="strata_h3_H8_ul_nvfp4all")
     ap.add_argument("--comm-mode", choices=["nvfp4_qk_fp8_v", "nvfp4_all", "fp8_all"], default="nvfp4_all")
+    ap.add_argument("--attn-backend", choices=["sage3", "int8"], default="sage3")
     ap.add_argument("--chunks", type=int, default=7, help="Head chunks per GPU (divides 28: 7->4h, 4->7h, 2->14h)")
     ap.add_argument("--steps", type=int, default=8)
     ap.add_argument("--runs", type=int, default=2)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out-dir", default="", help="Optional explicit output directory (defaults to BENCH_ROOT/out_name)")
     ap.add_argument("--no-lora", action="store_true")
+    ap.add_argument("--static-scales", action="store_true", help="Freeze step-0 activation scales (faster, may ghost fast motion)")
     ap.add_argument("--profile-last", action="store_true")
     ap.add_argument("--decode-vae", action="store_true")
     args = ap.parse_args()
@@ -673,7 +680,8 @@ def main():
 
     eng = DualGpuUlyssesH3(
         Path(args.sdit), comm_mode=args.comm_mode, num_chunks=args.chunks,
-        fused_rms_adaln=True, static_scales=True, use_lora=not args.no_lora,
+        fused_rms_adaln=True, static_scales=args.static_scales, use_lora=not args.no_lora,
+        attn_backend=args.attn_backend,
     )
     print(
         f"[{args.out_name}] Parallel Dual-GPU load in {eng.load_s:.2f}s | "
