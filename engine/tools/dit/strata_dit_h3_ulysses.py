@@ -633,8 +633,10 @@ def main():
     ap.add_argument("--out-name", default="strata_h3_H8_ul_nvfp4all")
     ap.add_argument("--comm-mode", choices=["nvfp4_qk_fp8_v", "nvfp4_all", "fp8_all"], default="nvfp4_all")
     ap.add_argument("--chunks", type=int, default=7, help="Head chunks per GPU (divides 28: 7->4h, 4->7h, 2->14h)")
+    ap.add_argument("--steps", type=int, default=8)
     ap.add_argument("--runs", type=int, default=2)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--out-dir", default="", help="Optional explicit output directory (defaults to BENCH_ROOT/out_name)")
     ap.add_argument("--no-lora", action="store_true")
     ap.add_argument("--profile-last", action="store_true")
     ap.add_argument("--decode-vae", action="store_true")
@@ -644,6 +646,8 @@ def main():
     import torch
     import torch.nn.functional as F
     import comfy.sample
+    import comfy.samplers
+    import comfy.model_sampling
     import comfy.nested_tensor
     import comfy.k_diffusion.sampling as k_sampling
     from comfy.ldm.minimax.model import PackedLayout, rope_rotation_table
@@ -651,16 +655,21 @@ def main():
 
     ref_dir = Path(args.ref_dir)
     sage3_ref_dir = Path(args.sage3_ref_dir)
-    out_dir = BENCH_ROOT / args.out_name
+    out_dir = Path(args.out_dir) if args.out_dir else (BENCH_ROOT / args.out_name)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     cond_data = torch.load(ref_dir / "cond.pt", weights_only=False)
-    ref_dense = torch.load(ref_dir / "latents.pt", weights_only=False)
-    ref_sage3 = torch.load(sage3_ref_dir / "latents.pt", weights_only=False) if (sage3_ref_dir / "latents.pt").exists() else None
+    ref_dense = torch.load(ref_dir / "latents.pt", weights_only=False) if (ref_dir / "latents.pt").exists() else None
+    ref_sage3 = torch.load(sage3_ref_dir / "latents.pt", weights_only=False) if (ref_dense is not None and (sage3_ref_dir / "latents.pt").exists()) else None
 
     cond = cond_data["cond"]
     width, height, length = cond_data["width"], cond_data["height"], cond_data["length"]
-    sigmas = ref_dense["sigmas"].to("cuda:0")
+    if ref_dense is not None and "sigmas" in ref_dense:
+        sigmas = ref_dense["sigmas"].to("cuda:0")
+    else:
+        ms = comfy.model_sampling.ModelSamplingDiscreteFlow()
+        ms.set_parameters(shift=12.0, multiplier=1.0)
+        sigmas = comfy.samplers.simple_scheduler(ms, args.steps).to("cuda:0")
 
     eng = DualGpuUlyssesH3(
         Path(args.sdit), comm_mode=args.comm_mode, num_chunks=args.chunks,

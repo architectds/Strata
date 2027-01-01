@@ -1,0 +1,595 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Strata-DiT Studio — Blackwell NVFP4 Video Engine</title>
+<style>
+  :root {
+    --bg: #0b0d12;
+    --panel: #131722;
+    --panel2: #191f2e;
+    --border: #252d40;
+    --text: #e8edf7;
+    --muted: #8b96ad;
+    --accent: #4f8cff;
+    --accent2: #7b5cff;
+    --ok: #2bd576;
+    --warn: #f5b942;
+    --err: #ff5c6c;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(1200px 600px at 15% -10%, #16213a 0%, var(--bg) 55%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    min-height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 14px 24px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(11, 13, 18, 0.85);
+    backdrop-filter: blur(10px);
+    position: sticky; top: 0; z-index: 20;
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    width: 34px; height: 34px; border-radius: 9px;
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    display: grid; place-items: center; font-weight: 800; font-size: 16px;
+    box-shadow: 0 4px 18px rgba(79, 140, 255, 0.35);
+  }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.2px; }
+  .brand small { color: var(--muted); font-size: 12px; display: block; }
+  .gpu-strip { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .pill {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 999px;
+    padding: 6px 12px; font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 8px;
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); display: inline-block; }
+  .dot.busy { background: var(--warn); animation: pulse 1.1s infinite; }
+  .dot.err { background: var(--err); }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .vram-bar { width: 64px; height: 6px; background: #22293b; border-radius: 4px; overflow: hidden; }
+  .vram-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width 0.3s; }
+
+  main {
+    display: grid;
+    grid-template-columns: 420px 1fr;
+    gap: 20px;
+    max-width: 1560px;
+    margin: 0 auto;
+    padding: 20px 24px 40px;
+  }
+  @media (max-width: 1024px) {
+    main { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px;
+  }
+  .card h2 {
+    margin: 0 0 14px; font-size: 14px; font-weight: 600;
+    color: var(--muted); text-transform: uppercase; letter-spacing: 0.7px;
+  }
+  .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px; }
+  .tab {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
+    padding: 10px 12px; border-radius: 10px; cursor: pointer; text-align: left; transition: all 0.15s;
+  }
+  .tab strong { display: block; color: var(--text); font-size: 13px; margin-bottom: 2px; }
+  .tab span { font-size: 11px; }
+  .tab.active {
+    border-color: var(--accent);
+    background: rgba(79, 140, 255, 0.12);
+    box-shadow: 0 0 0 1px rgba(79, 140, 255, 0.35) inset;
+  }
+
+  label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 6px; font-weight: 500; }
+  textarea, input[type="text"], input[type="number"], select {
+    width: 100%; background: var(--panel2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px;
+    font-size: 13px; font-family: inherit; outline: none;
+  }
+  textarea:focus, input:focus, select:focus { border-color: var(--accent); }
+  textarea { min-height: 110px; resize: vertical; line-height: 1.45; }
+
+  .presets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
+    font-size: 11px; padding: 5px 9px; border-radius: 999px; cursor: pointer;
+  }
+  .chip:hover { color: var(--text); border-color: var(--accent); }
+
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+
+  .dropzone {
+    border: 1.5px dashed var(--border); border-radius: 10px; padding: 14px;
+    text-align: center; cursor: pointer; background: rgba(25, 31, 46, 0.5);
+    transition: border-color 0.15s; position: relative;
+  }
+  .dropzone:hover, .dropzone.drag { border-color: var(--accent); }
+  .dropzone img { max-height: 130px; max-width: 100%; border-radius: 6px; margin-top: 8px; }
+  .dropzone .hint { font-size: 12px; color: var(--muted); }
+  .clear-img {
+    position: absolute; top: 8px; right: 8px; background: rgba(0,0,0,0.65);
+    color: #fff; border: 1px solid var(--border); border-radius: 6px;
+    font-size: 11px; padding: 3px 7px; cursor: pointer; display: none;
+  }
+
+  .btn {
+    width: 100%; margin-top: 16px; padding: 12px 16px; border: 0; border-radius: 10px;
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    color: #fff; font-weight: 700; font-size: 14px; cursor: pointer;
+    box-shadow: 0 6px 20px rgba(79, 140, 255, 0.3);
+    transition: transform 0.1s, opacity 0.15s;
+  }
+  .btn:hover:not(:disabled) { transform: translateY(-1px); }
+  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-sm {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    padding: 7px 12px; border-radius: 8px; font-size: 12px; cursor: pointer; text-decoration: none;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn-sm:hover { border-color: var(--accent); }
+
+  .progress-box {
+    margin-top: 14px; padding: 12px; border-radius: 10px;
+    background: var(--panel2); border: 1px solid var(--border); display: none;
+  }
+  .progress-top { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 8px; }
+  .pbar { height: 8px; background: #10141f; border-radius: 6px; overflow: hidden; }
+  .pfill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--ok)); transition: width 0.3s; }
+  .progress-sub { font-size: 11px; color: var(--muted); margin-top: 6px; }
+
+  .player-wrap {
+    background: #06080c; border-radius: 10px; overflow: hidden;
+    border: 1px solid var(--border); aspect-ratio: 16 / 9; display: grid; place-items: center;
+  }
+  .player-wrap video { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .empty-player { color: var(--muted); font-size: 13px; text-align: center; padding: 30px; }
+
+  .meta-bar {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+    gap: 10px; margin-top: 12px;
+  }
+  .stats { display: flex; flex-wrap: wrap; gap: 8px; }
+  .stat {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 5px 9px; font-size: 11px; color: var(--muted);
+  }
+  .stat b { color: var(--text); }
+
+  .gallery-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 12px; margin-top: 12px;
+  }
+  .g-item {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 10px;
+    overflow: hidden; cursor: pointer; transition: border-color 0.15s, transform 0.1s;
+  }
+  .g-item:hover { border-color: var(--accent); transform: translateY(-2px); }
+  .g-item.selected { border-color: var(--ok); }
+  .g-thumb {
+    width: 100%; aspect-ratio: 16/9; background: #07090e; object-fit: cover; display: block;
+  }
+  .g-info { padding: 8px 10px; }
+  .g-name { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .g-sub { font-size: 11px; color: var(--muted); margin-top: 2px; display: flex; justify-content: space-between; }
+  .seed-row { display: flex; gap: 6px; }
+  .seed-row button {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 9px; padding: 0 11px; cursor: pointer; font-size: 14px;
+  }
+  .seed-row button:hover { border-color: var(--accent); }
+  .err-banner {
+    margin-top: 10px; padding: 10px 12px; border-radius: 9px;
+    background: rgba(255, 92, 108, 0.12); border: 1px solid rgba(255, 92, 108, 0.45);
+    color: #ffb3ba; font-size: 12px; display: none; white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">S</div>
+    <div>
+      <h1>Strata-DiT Studio</h1>
+      <small id="subtitle">Blackwell sm_120 NVFP4 + SageAttention3 Full Dense</small>
+    </div>
+  </div>
+  <div class="gpu-strip">
+    <div class="pill"><span class="dot" id="statusDot"></span><span id="statusText">Connecting...</span></div>
+    <div class="pill" id="gpu0Pill">GPU 0: --</div>
+    <div class="pill" id="gpu1Pill">GPU 1: --</div>
+    <div class="pill" id="cachePill">Cache: 0</div>
+  </div>
+</header>
+
+<main>
+  <!-- Left Control Column -->
+  <section class="card">
+    <h2>Generator</h2>
+    <div class="tabs">
+      <button class="tab active" id="tabH3" onclick="selectEngine('h3')">
+        <strong>MiniMax H3 · 768p + Audio</strong>
+        <span>24fps Stereo · ~13s/s Full Dense</span>
+      </button>
+      <button class="tab" id="tabWan" onclick="selectEngine('wan22')">
+        <strong>LightWan 2.2 · 480p I2V</strong>
+        <span>16fps Video · ~4.8s/s Full Dense</span>
+      </button>
+    </div>
+
+    <label for="prompt">Prompt</label>
+    <textarea id="prompt" placeholder="Describe your scene, camera motion, lighting, and audio..."></textarea>
+    <div class="presets" id="presetBar"></div>
+
+    <div id="imageSection">
+      <label id="imageLabel">First Frame Image (optional for H3, recommended for Wan 2.2 I2V)</label>
+      <div class="dropzone" id="dropzone" onclick="document.getElementById('fileInput').click()">
+        <input type="file" id="fileInput" accept="image/*" style="display:none" />
+        <button class="clear-img" id="clearImgBtn" onclick="clearImage(event)">Clear</button>
+        <div class="hint" id="dropHint">Drop an image here or click to upload (PNG / JPG / WebP)</div>
+        <img id="imgPreview" style="display:none" />
+      </div>
+    </div>
+
+    <label for="modeSelect">Attention & Acceleration Mode</label>
+    <select id="modeSelect"></select>
+
+    <div class="grid2">
+      <div>
+        <label for="resSelect">Resolution & Length</label>
+        <select id="resSelect"></select>
+      </div>
+      <div>
+        <label for="stepsInput">Steps</label>
+        <input type="number" id="stepsInput" min="2" max="20" value="8" />
+      </div>
+    </div>
+
+    <div class="grid2">
+      <div>
+        <label for="seedInput">Seed</label>
+        <div class="seed-row">
+          <input type="number" id="seedInput" value="2027" />
+          <button title="Randomize seed" onclick="randomSeed()">🎲</button>
+        </div>
+      </div>
+      <div id="loraWrap">
+        <label for="loraSelect">Turbo v4 LoRA (Exact BF16)</label>
+        <select id="loraSelect">
+          <option value="true" selected>Enabled (Recommended)</option>
+          <option value="false">Disabled</option>
+        </select>
+      </div>
+    </div>
+
+    <button class="btn" id="genBtn" onclick="startGenerate()">Generate Video</button>
+    <div class="err-banner" id="errBox"></div>
+
+    <div class="progress-box" id="progressBox">
+      <div class="progress-top">
+        <strong id="progStage">Initializing...</strong>
+        <span id="progPct">0%</span>
+      </div>
+      <div class="pbar"><div class="pfill" id="progFill"></div></div>
+      <div class="progress-sub" id="progDetail">Waiting for GPU...</div>
+    </div>
+  </section>
+
+  <!-- Right Preview & Gallery Column -->
+  <section style="display:flex; flex-direction:column; gap:18px;">
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+        <h2 style="margin:0;" id="nowPlayingTitle">Preview Theater</h2>
+        <div style="display:flex; gap:8px;">
+          <a class="btn-sm" id="downloadBtn" href="#" download style="display:none;">⬇ Download MP4</a>
+          <button class="btn-sm" onclick="refreshGallery()">↻ Refresh</button>
+        </div>
+      </div>
+      <div class="player-wrap" id="playerWrap">
+        <div class="empty-player">Select a clip from the gallery below or click <b>Generate Video</b> to render a new clip.</div>
+      </div>
+      <div class="meta-bar">
+        <div class="stats" id="statsBar"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <h2 style="margin:0;">Generated Clips Gallery</h2>
+        <span style="font-size:12px; color:var(--muted);" id="galleryCount">0 clips</span>
+      </div>
+      <div class="gallery-grid" id="galleryGrid"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+const ENGINE_CFG = {
+  h3: {
+    modes: [
+      { id: "ulysses_sage3", label: "2-GPU Full Dense (NVFP4 Ulysses + Sage3 · ~13s/s) ★" },
+      { id: "sage3", label: "1-GPU Full Dense (SageAttention3 FP4 · ~18.3s/s)" },
+      { id: "hybrid", label: "1-GPU Hybrid (Steps 1-2 Dense + Spark 20%)" },
+      { id: "spark20", label: "1-GPU Fast Spark 20% (~13s/s, GPU 1 resident)" },
+    ],
+    res: [
+      { label: "1344×768 · 5.17s (124f, 24fps)", w: 1344, h: 768, l: 124 },
+      { label: "1344×768 · 3.04s (73f, Fast Preview)", w: 1344, h: 768, l: 73 },
+      { label: "1024×576 · 5.17s (124f, 24fps)", w: 1024, h: 576, l: 124 },
+    ],
+    steps: 8,
+    presets: [
+      { name: "🐉 Dark Fantasy Boss", text: "Third-person AAA dark fantasy action RPG gameplay, an armored knight wielding a glowing blue runic greatsword rolls and dodges a colossal molten fire dragon breathing roaring orange flames across rain-slicked ancient stone ruins at night, sparks and glowing embers flying through volumetric mist, Unreal Engine 5 photorealistic lighting, epic orchestral boss battle music with loud dragon roar and clashing steel." },
+      { name: "🏎️ Cyberpunk Drift", text: "Cinematic chase camera behind a sleek matte-black futuristic sports car drifting at high speed through neon-drenched rain-slicked Tokyo highway tunnels at midnight, glowing pink and cyan reflections across wet asphalt, turbo exhaust backfire sparks, roaring twin-turbo engine and synthwave bass." },
+      { name: "🐕 Sunrise Beach", text: "A cinematic wide shot of a golden retriever running along a misty ocean shoreline at sunrise, warm golden sunlight reflecting off wet sand, gentle ocean waves crashing softly, natural ambient sound of ocean waves." },
+      { name: "⚔️ Anime Sword Duel", text: "High-budget anime action scene, two samurai clashing glowing katana blades atop a misty bamboo temple roof during a thunderstorm, dramatic lightning flashes, swirling cherry blossom petals and rain droplets in slow motion, sharp metallic sword rings and thunder." },
+    ],
+  },
+  wan22: {
+    modes: [
+      { id: "sage3", label: "2-GPU Full Dense (SageAttention3 + Dual VAE · ~4.8s/s) ★" },
+      { id: "spark15", label: "2-GPU Fast Spark 15% (~4.1s/s)" },
+      { id: "spark20", label: "2-GPU Spark 20% (~4.3s/s)" },
+      { id: "dense", label: "2-GPU INT8 Dense (Reference)" },
+    ],
+    res: [
+      { label: "832×480 · 5.0s (81f, 16fps)", w: 832, h: 480, l: 81 },
+      { label: "832×480 · 3.0s (49f, Fast Preview)", w: 832, h: 480, l: 49 },
+    ],
+    steps: 4,
+    presets: [
+      { name: "🗼 Coastal Lighthouse", text: "Slow cinematic camera pan across a sunlit coastal lighthouse above turquoise waves, soft clouds drifting across a clear morning sky, crisp photorealistic detail." },
+      { name: "🎮 Sci-Fi Hangar", text: "Smooth tracking camera gliding through a futuristic sci-fi starship hangar, volumetric sunbeams piercing steam vents, engineers walking beside a sleek titanium fighter craft." },
+      { name: "🌲 Misty Forest", text: "Gentle dolly shot moving forward through an ancient sunlit pine forest with golden light rays filtering through morning mist and swaying ferns." },
+    ],
+  }
+};
+
+let currentEngine = "h3";
+let uploadedImagePath = null;
+let lastCompletedJobId = null;
+
+function selectEngine(eng) {
+  currentEngine = eng;
+  document.getElementById("tabH3").classList.toggle("active", eng === "h3");
+  document.getElementById("tabWan").classList.toggle("active", eng === "wan22");
+  const cfg = ENGINE_CFG[eng];
+  const mSel = document.getElementById("modeSelect");
+  mSel.innerHTML = cfg.modes.map(m => `<option value="${m.id}">${m.label}</option>`).join("");
+  const rSel = document.getElementById("resSelect");
+  rSel.innerHTML = cfg.res.map((r, i) => `<option value="${i}">${r.label}</option>`).join("");
+  document.getElementById("stepsInput").value = cfg.steps;
+  document.getElementById("loraWrap").style.display = eng === "h3" ? "block" : "none";
+  document.getElementById("imageSection").style.display = eng === "wan22" ? "block" : "none";
+  document.getElementById("imageLabel").textContent =
+    "First Frame Image (drop your image for Wan 2.2 I2V, or leave blank for built-in ocean test frame)";
+  const pBar = document.getElementById("presetBar");
+  pBar.innerHTML = cfg.presets.map((p, idx) =>
+    `<button class="chip" type="button" onclick="applyPreset(${idx})">${p.name}</button>`
+  ).join("");
+  if (!document.getElementById("prompt").value.trim()) {
+    document.getElementById("prompt").value = cfg.presets[0].text;
+  }
+}
+
+function applyPreset(idx) {
+  document.getElementById("prompt").value = ENGINE_CFG[currentEngine].presets[idx].text;
+}
+
+function randomSeed() {
+  document.getElementById("seedInput").value = Math.floor(Math.random() * 900000) + 1000;
+}
+
+function clearImage(ev) {
+  ev.stopPropagation();
+  uploadedImagePath = null;
+  document.getElementById("imgPreview").style.display = "none";
+  document.getElementById("clearImgBtn").style.display = "none";
+  document.getElementById("dropHint").style.display = "block";
+  document.getElementById("fileInput").value = "";
+}
+
+async function uploadFile(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const dataUrl = reader.result;
+    const res = await fetch("/api/upload", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filename: file.name, data_url: dataUrl })
+    });
+    const j = await res.json();
+    if (j.path) {
+      uploadedImagePath = j.path;
+      const img = document.getElementById("imgPreview");
+      img.src = dataUrl; img.style.display = "inline-block";
+      document.getElementById("dropHint").style.display = "none";
+      document.getElementById("clearImgBtn").style.display = "block";
+    }
+  };
+  reader.readAsDataURL(file);
+}
+
+const dz = document.getElementById("dropzone");
+dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("drag"); });
+dz.addEventListener("dragleave", () => dz.classList.remove("drag"));
+dz.addEventListener("drop", e => {
+  e.preventDefault(); dz.classList.remove("drag");
+  if (e.dataTransfer.files && e.dataTransfer.files[0]) uploadFile(e.dataTransfer.files[0]);
+});
+document.getElementById("fileInput").addEventListener("change", e => {
+  if (e.target.files && e.target.files[0]) uploadFile(e.target.files[0]);
+});
+
+async function startGenerate() {
+  const errBox = document.getElementById("errBox");
+  errBox.style.display = "none";
+  const cfg = ENGINE_CFG[currentEngine];
+  const r = cfg.res[parseInt(document.getElementById("resSelect").value, 10) || 0];
+  const payload = {
+    engine: currentEngine,
+    mode: document.getElementById("modeSelect").value,
+    prompt: document.getElementById("prompt").value.trim(),
+    width: r.w, height: r.h, length: r.l,
+    steps: parseInt(document.getElementById("stepsInput").value, 10) || cfg.steps,
+    seed: parseInt(document.getElementById("seedInput").value, 10) || 42,
+    use_lora: document.getElementById("loraSelect").value === "true",
+    first_frame_path: uploadedImagePath,
+  };
+  if (!payload.prompt) {
+    errBox.textContent = "Please enter a prompt first.";
+    errBox.style.display = "block";
+    return;
+  }
+  document.getElementById("genBtn").disabled = true;
+  try {
+    const res = await fetch("/api/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const j = await res.json();
+    if (!res.ok) {
+      errBox.textContent = j.error || "Failed to start generation";
+      errBox.style.display = "block";
+      document.getElementById("genBtn").disabled = false;
+    } else {
+      document.getElementById("progressBox").style.display = "block";
+    }
+  } catch (e) {
+    errBox.textContent = String(e);
+    errBox.style.display = "block";
+    document.getElementById("genBtn").disabled = false;
+  }
+}
+
+function playClip(url, title, meta) {
+  document.getElementById("nowPlayingTitle").textContent = title || "Preview Theater";
+  document.getElementById("playerWrap").innerHTML =
+    `<video src="${url}" controls autoplay loop playsinline></video>`;
+  const dl = document.getElementById("downloadBtn");
+  dl.href = url;
+  dl.style.display = "inline-flex";
+  const sb = document.getElementById("statsBar");
+  if (meta && meta.timings) {
+    const t = meta.timings;
+    const vidSec = meta.engine === "h3" ? (meta.resolution[2] / 24.0) : (meta.resolution[2] / 16.0);
+    const sPerS = (t.wall_s / vidSec).toFixed(2);
+    sb.innerHTML = [
+      `Engine: <b>${meta.engine} / ${meta.mode}</b>`,
+      `DiT: <b>${t.dit_s}s</b>`,
+      t.video_vae_s ? `VAE: <b>${t.video_vae_s}s</b>` : "",
+      t.mp4_mux_s ? `NVENC: <b>${t.mp4_mux_s}s</b>` : "",
+      `Wall: <b>${t.wall_s}s (${sPerS} s/s)</b>`,
+      `TE Cache: <b>${meta.cond_cache_hit ? "HIT (0s)" : (t.te_s + "s")}</b>`,
+    ].filter(Boolean).map(s => `<span class="stat">${s}</span>`).join("");
+  } else {
+    sb.innerHTML = "";
+  }
+}
+
+async function refreshGallery() {
+  try {
+    const res = await fetch("/api/gallery");
+    const j = await res.json();
+    const items = j.clips || [];
+    document.getElementById("galleryCount").textContent = `${items.length} clip${items.length === 1 ? "" : "s"}`;
+    const grid = document.getElementById("galleryGrid");
+    grid.innerHTML = items.map((c, idx) => `
+      <div class="g-item" onclick='playClip(${JSON.stringify(c.url)}, ${JSON.stringify(c.name)}, null)'>
+        ${c.thumb_url
+          ? `<img class="g-thumb" src="${c.thumb_url}" loading="lazy" />`
+          : `<video class="g-thumb" src="${c.url}#t=1.0" muted preload="metadata"></video>`}
+        <div class="g-info">
+          <div class="g-name" title="${c.name}">${c.name}</div>
+          <div class="g-sub"><span>${c.size_mb} MB</span><span>${c.mtime_str}</span></div>
+        </div>
+      </div>
+    `).join("");
+    if (items.length > 0 && !document.querySelector("#playerWrap video")) {
+      playClip(items[0].url, items[0].name, null);
+    }
+  } catch (e) {}
+}
+
+function fmtGpu(el, idx, g) {
+  if (!g) { el.textContent = `GPU ${idx}: N/A`; return; }
+  const used = Math.max(0, g.total_gb - g.free_gb).toFixed(1);
+  const pct = Math.min(100, Math.round(((g.total_gb - g.free_gb) / g.total_gb) * 100));
+  el.innerHTML = `GPU ${idx}: <b style="color:var(--text)">${used}/${g.total_gb}G</b>
+    <div class="vram-bar"><div class="vram-fill" style="width:${pct}%"></div></div>`;
+}
+
+async function pollStatus() {
+  try {
+    const res = await fetch("/api/status");
+    const s = await res.json();
+    const dot = document.getElementById("statusDot");
+    const st = document.getElementById("statusText");
+    if (s.gpu_mem) {
+      fmtGpu(document.getElementById("gpu0Pill"), 0, s.gpu_mem.gpu0);
+      fmtGpu(document.getElementById("gpu1Pill"), 1, s.gpu_mem.gpu1);
+    }
+    if (s.cache) {
+      document.getElementById("cachePill").textContent = `Cache: ${s.cache.entries} (${s.cache.hits} hits)`;
+    }
+    if (s.lan_url) {
+      document.getElementById("subtitle").textContent = `LAN Studio · ${s.lan_url} · Active: ${s.active_engine || "idle"}`;
+    }
+    const job = s.job;
+    if (job && job.state === "running") {
+      dot.className = "dot busy";
+      st.textContent = job.stage || "Rendering...";
+      document.getElementById("genBtn").disabled = true;
+      document.getElementById("progressBox").style.display = "block";
+      document.getElementById("progStage").textContent = job.stage || "Rendering...";
+      document.getElementById("progPct").textContent = `${job.progress_pct || 0}%`;
+      document.getElementById("progFill").style.width = `${job.progress_pct || 0}%`;
+      document.getElementById("progDetail").textContent = job.detail || "";
+    } else {
+      dot.className = (job && job.state === "error") ? "dot err" : "dot";
+      st.textContent = (job && job.state === "error") ? "Last job failed" : "Ready";
+      document.getElementById("genBtn").disabled = false;
+      if (job && job.state === "done" && job.id !== lastCompletedJobId) {
+        lastCompletedJobId = job.id;
+        document.getElementById("progStage").textContent = "Complete!";
+        document.getElementById("progPct").textContent = "100%";
+        document.getElementById("progFill").style.width = "100%";
+        document.getElementById("progDetail").textContent = `Finished in ${job.result.timings.wall_s}s`;
+        if (job.result && job.result.media_url) {
+          playClip(job.result.media_url, job.result.out_name || "Generated Clip", job.result);
+        }
+        refreshGallery();
+      } else if (job && job.state === "error" && job.id !== lastCompletedJobId) {
+        lastCompletedJobId = job.id;
+        const errBox = document.getElementById("errBox");
+        errBox.textContent = job.error || "Unknown error";
+        errBox.style.display = "block";
+        document.getElementById("progressBox").style.display = "none";
+      }
+    }
+  } catch (e) {
+    document.getElementById("statusDot").className = "dot err";
+    document.getElementById("statusText").textContent = "Offline";
+  }
+}
+
+selectEngine("h3");
+refreshGallery();
+pollStatus();
+setInterval(pollStatus, 900);
+</script>
+</body>
+</html>
