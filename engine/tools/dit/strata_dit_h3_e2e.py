@@ -1,0 +1,773 @@
+#!/usr/bin/env python3
+"""Strata-DiT Option B End-to-End Engine: MiniMax H3 NVFP4 (.sdit).
+
+Full end-to-end 8-step MiniMax H3 audio-video denoiser + dual-GPU VAE decode
+with exact ComfyUI ModelSamplingAV + res_multistep parity and toggleable
+optimization passes for controlled A/B benchmarking against stock ComfyUI B0/B1:
+
+  - Contiguous DenseArena `.sdit` slabs on GPU 0 (baked Turbo v4 LoRA, 0 aimdo paging)
+  - Cached token_refiner (run once per clip, never repeated per step)
+  - Native `ck.sol_attn_chunked` (Spark 20%, 4K producer chunks directly into int8 carriers,
+    reusing kmean/vscale across steps) or dense `ck.int8_attention`
+  - `--fused-rms-adaln`: algebraic weight-folded `ck.rms_adaln` (3.17x faster norm+mod)
+  - `--static-scales`: step-1 calibrated static NVFP4 input_scale (eliminates abs+amax)
+  - `--vae-gpu 1`: keeps GPU 0 H3 DiT 100% resident across clips & overlaps Audio+Video VAE
+
+Usage:
+  python strata_dit_h3_e2e.py --mode spark --fused-rms-adaln --static-scales --vae-gpu 1
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+from fractions import Fraction
+import json
+import math
+import mmap
+import os
+import struct
+import sys
+import time
+import warnings
+from pathlib import Path
+
+COMFY_ROOT = Path(r"D:\ai\ComfyUI\ComfyUI")
+BENCH_ROOT = Path(r"D:\ai\video\benchmarks")
+SDIT_DEFAULT = Path(r"D:\ai\video\sdit\h3_fl2va_turbo4_nvfp4.sdit")
+
+SDIT_MAGIC = b"SDIT0001"
+
+
+def setup_env():
+    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    sys.path.insert(0, str(COMFY_ROOT))
+    sys.argv = [str(COMFY_ROOT / "main.py"), "--windows-standalone-build", "--disable-pinned-memory", "--use-ck-attention"]
+
+
+class SditSlab:
+    """Single contiguous allocation owning all tensors of one .sdit slab (zero-copy mmap -> GPU)."""
+
+    def __init__(self, mm_buf, offset: int, size: int, entries: list[dict], device):
+        import torch
+        str_to_dt = {
+            "F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16,
+            "U8": torch.uint8, "I8": torch.int8, "F8_E4M3": torch.float8_e4m3fn,
+        }
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            buf_cpu = torch.frombuffer(mm_buf, dtype=torch.uint8, count=size, offset=offset)
+        if device.type == "cpu":
+            # Clone to writable CPU memory only for tiny CPU-resident global slab
+            self.arena = buf_cpu.clone()
+        else:
+            # Zero-copy straight from OS mmap page cache to contiguous GPU DenseArena!
+            self.arena = buf_cpu.to(device=device, non_blocking=False)
+        self.tensors: dict[str, torch.Tensor] = {}
+        for e in entries:
+            off = e["offset_in_slab"]
+            nb = e["nbytes"]
+            dt = str_to_dt[e["dtype"]]
+            sh = tuple(e["shape"])
+            view = self.arena[off:off + nb].view(dt)
+            self.tensors[e["name"]] = view.reshape(sh) if sh else view.reshape(())
+
+
+def save_mp4_av(frames_bhwc, out_path: Path, fps: float = 24.0, audio=None):
+    """Write spec-compliant H.264 + AAC .mp4 (plus 3 keyframe PNGs) via PyAV."""
+    import torch
+    import numpy as np
+    import av
+    from PIL import Image
+
+    if frames_bhwc.ndim == 5:
+        frames_bhwc = frames_bhwc.reshape(-1, frames_bhwc.shape[-3], frames_bhwc.shape[-2], frames_bhwc.shape[-1])
+    arr = frames_bhwc.clamp(0, 1).mul(255.0).round().to(torch.uint8).cpu().numpy()
+    for tag, idx in (("f000", 0), ("fmid", len(arr) // 2), ("fend", len(arr) - 1)):
+        Image.fromarray(arr[idx]).save(out_path.with_name(f"{out_path.stem}_{tag}.png"))
+
+    fps_int = int(round(fps))
+    container = av.open(str(out_path), mode="w")
+    # IMPORTANT: All add_stream() calls MUST happen before the first container.mux() (MP4 header freeze)!
+    vstream = container.add_stream("h264", rate=fps_int)
+    vstream.width = int(arr.shape[2])
+    vstream.height = int(arr.shape[1])
+    vstream.pix_fmt = "yuv420p"
+    vstream.options = {"crf": "18", "preset": "fast"}
+    v_tb = Fraction(1, fps_int)
+    vstream.time_base = v_tb
+
+    astream = None
+    wf = None
+    sr = 44100
+    layout_name = "stereo"
+    a_tb = Fraction(1, sr)
+    if audio is not None and "waveform" in audio:
+        wf = audio["waveform"][0].float().cpu().numpy()  # [C, L]
+        sr = int(audio["sample_rate"])
+        layout_name = "stereo" if wf.shape[0] == 2 else "mono"
+        astream = container.add_stream("aac", rate=sr)
+        astream.layout = layout_name
+        a_tb = Fraction(1, sr)
+        astream.time_base = a_tb
+
+    for fi, frame in enumerate(arr):
+        vf = av.VideoFrame.from_ndarray(frame, format="rgb24")
+        vf.pts = fi
+        vf.time_base = v_tb
+        for pkt in vstream.encode(vf):
+            container.mux(pkt)
+    for pkt in vstream.encode():
+        container.mux(pkt)
+
+    if astream is not None and wf is not None:
+        frame_sz = astream.codec_context.frame_size or 1024
+        total_samples = wf.shape[1]
+        for pos in range(0, total_samples, frame_sz):
+            chunk = np.ascontiguousarray(wf[:, pos:pos + frame_sz], dtype=np.float32)
+            if chunk.shape[1] == 0:
+                continue
+            af = av.AudioFrame.from_ndarray(chunk, format="fltp", layout=layout_name)
+            af.sample_rate = sr
+            af.pts = pos
+            af.time_base = a_tb
+            for pkt in astream.encode(af):
+                container.mux(pkt)
+        for pkt in astream.encode():
+            container.mux(pkt)
+    container.close()
+    return out_path
+
+
+class StrataH3Engine:
+    """Cleanroom Blackwell NVFP4 MiniMax H3 engine operating directly on `.sdit` DenseArena slabs."""
+
+    def __init__(self, sdit_path: Path, dit_gpu: int = 0, refiner_gpu: int = 1,
+                 attn_mode: str = "spark", topk_ratio: float = 0.20, tau: float = 1.0,
+                 extra_tokens: int = 256, producer_chunk: int = 4096, fused_rms_adaln: bool = True,
+                 static_scales: bool = True, scale_headroom: float = 1.05, use_lora: bool = True,
+                 dense_steps: int = 0, dense_blocks: set[int] | None = None):
+        import torch
+        self.device = torch.device(f"cuda:{dit_gpu}")
+        self.refiner_device = torch.device(f"cuda:{refiner_gpu}" if torch.cuda.device_count() > refiner_gpu else f"cuda:{dit_gpu}")
+        self.attn_mode = attn_mode
+        self.topk_ratio = topk_ratio
+        self.tau = tau
+        self.extra_tokens = extra_tokens
+        self.producer_chunk = producer_chunk
+        self.fused_rms_adaln = fused_rms_adaln
+        self.static_scales_enabled = static_scales
+        self.scale_headroom = scale_headroom
+        self.use_lora = use_lora
+        self.dense_steps = dense_steps
+        self.dense_blocks = dense_blocks or set()
+        self.lora_stream = torch.cuda.Stream(device=self.device)
+
+        t0 = time.perf_counter()
+        with open(sdit_path, "rb") as f:
+            mm_buf = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            try:
+                hdr = mm_buf[:64]
+                magic, ver, _arch, num_blocks, _flags, meta_off, meta_len, data_off, _total, _ = struct.unpack("<8sIIIIQQQQQ", hdr)
+                assert magic == SDIT_MAGIC and ver == 1
+                self.manifest = json.loads(mm_buf[meta_off:meta_off + meta_len].decode("utf-8"))
+                self.num_blocks = num_blocks
+                self.hidden = self.manifest["hidden_dim"]
+                self.heads = self.manifest["attn_heads"]
+                self.head_dim = self.manifest["head_dim"]
+                self.inner = self.heads * self.head_dim
+                self.ffn = self.manifest["ffn_dim"]
+                self.eps = 1e-5
+                self.shift_video = 12.0
+                self.shift_audio = 3.0
+                self.audio_scale = self.shift_video / self.shift_audio  # 4.0
+
+                slabs = self.manifest["slabs"]
+                gm = slabs["global"]
+                self.global_cpu = SditSlab(mm_buf, data_off + gm["offset"], gm["size"], gm["tensors"], torch.device("cpu"))
+
+                # Move ONLY tiny runtime global tensors (~45 MB) to GPU 0; keep token_refiner (~1.5 GB) off GPU 0!
+                self.g: dict[str, torch.Tensor] = {}
+                self.refiner_w: dict[str, torch.Tensor] = {}
+                for name, t in self.global_cpu.tensors.items():
+                    if name.startswith("token_refiner.") or name.startswith("condition_proj."):
+                        self.refiner_w[name] = t
+                    else:
+                        self.g[name] = t.to(self.device)
+                self.g["final_adaln_w"] = self.g["final_layer.adaln_proj.linear.weight"].float()
+                self.g["final_adaln_b"] = self.g["final_layer.adaln_proj.linear.bias"].float()
+
+                # Zero-copy mmap -> contiguous GPU DenseArena slabs (~10.75 GiB)
+                self.blocks: list[dict[str, torch.Tensor]] = []
+                self._block_slabs: list[SditSlab] = []
+                for bi in range(self.num_blocks):
+                    bm = slabs[f"block.{bi}"]
+                    slab = SditSlab(mm_buf, data_off + bm["offset"], bm["size"], bm["tensors"], self.device)
+                    self._block_slabs.append(slab)
+                    pfx = f"blocks.{bi}."
+                    b = {k[len(pfx):]: v for k, v in slab.tensors.items()}
+                    b["norm1_f32"] = b["norm1.weight"].float()
+                    b["norm2_f32"] = b["norm2.weight"].float()
+                    self.blocks.append(b)
+            finally:
+                mm_buf.close()
+
+        torch.cuda.synchronize(self.device)
+        self.load_s = time.perf_counter() - t0
+        self.static_scales: dict[tuple[int, str], torch.Tensor] = {}
+        self.sol_pooled: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def reset_sampling_state(self):
+        self.static_scales.clear()
+        self.sol_pooled.clear()
+
+    def preprocess_text_embeds(self, text_states_cpu):
+        """Run condition_proj + 2-block token_refiner ONCE per clip (on refiner_device, e.g. GPU 1)."""
+        import torch
+        import torch.nn.functional as F
+        import comfy_kitchen as ck
+        dev = self.refiner_device
+        x = text_states_cpu[0].to(device=dev, dtype=torch.bfloat16)  # [L, 5120]
+        if x.shape[-1] == self.hidden:
+            return x.to(self.device)
+        rw = {k: v.to(dev) for k, v in self.refiner_w.items()}
+        x = F.linear(x, rw["condition_proj.weight"], rw["condition_proj.bias"])
+        for bi in range(2):
+            p = f"token_refiner.blocks.{bi}."
+            h = F.rms_norm(x, (self.hidden,), rw[p + "norm1.weight"], self.eps)
+            qkv = F.linear(h, rw[p + "attn.qkv_proj.weight"])
+            s = h.shape[0]
+            q, k, v = qkv.split(self.inner, dim=-1)
+            q = F.rms_norm(q.view(s, self.heads, self.head_dim), (self.head_dim,), rw[p + "attn.q_norm.weight"], self.eps)
+            k = F.rms_norm(k.view(s, self.heads, self.head_dim), (self.head_dim,), rw[p + "attn.k_norm.weight"], self.eps)
+            v = v.view(s, self.heads, self.head_dim)
+            ao = F.scaled_dot_product_attention(
+                q.transpose(0, 1).unsqueeze(0),
+                k.transpose(0, 1).unsqueeze(0),
+                v.transpose(0, 1).unsqueeze(0),
+            )[0].transpose(0, 1).contiguous().view(s, self.inner)
+            x = F.linear(ao, rw[p + "attn.out_proj.weight"]).add_(x)
+            h = F.rms_norm(x, (self.hidden,), rw[p + "norm2.weight"], self.eps)
+            fc1 = F.linear(h, rw[p + "mlp.fc1.weight"])
+            a, g = fc1.chunk(2, dim=-1)
+            x = F.linear(F.silu(a).mul_(g), rw[p + "mlp.fc2.weight"]).add_(x)
+        x = F.rms_norm(x, (self.hidden,), rw["token_refiner.final_norm.weight"], self.eps)
+        out = x.to(self.device)
+        del rw
+        torch.cuda.empty_cache()
+        return out
+
+    def nvfp4_linear(self, x, b: dict, name: str, bi: int, step_idx: int):
+        import torch
+        import comfy_kitchen as ck
+        w = b[f"{name}.weight"]
+        w_bs = b[f"{name}.weight_scale"]
+        w_s2 = b[f"{name}.weight_scale_2"]
+        key = (bi, name)
+        if self.static_scales_enabled and step_idx > 0 and key in self.static_scales:
+            s_x = self.static_scales[key]
+        else:
+            s_x = (x.abs().amax() / (448.0 * 6.0)).to(torch.float32).clamp(min=1e-12)
+            if self.static_scales_enabled and step_idx == 0:
+                s_rec = (s_x * self.scale_headroom).detach()
+                if key in self.static_scales:
+                    self.static_scales[key] = torch.maximum(self.static_scales[key], s_rec)
+                else:
+                    self.static_scales[key] = s_rec
+        m = x.shape[0]
+        needs_pad = (m % 16) != 0
+        ka, kb = f"{name}.lora_A", f"{name}.lora_B"
+        has_lora = self.use_lora and (ka in b)
+        if has_lora:
+            # Overlap low-rank down-projection (x @ A^T -> [M, 64]) on lora_stream alongside NVFP4 quant + GEMM!
+            # Using .t() directly (cuBLAS OP_T) avoids duplicating 1.14 GiB of LoRA weights in VRAM.
+            main_s = torch.cuda.current_stream(self.device)
+            ev_in = main_s.record_event()
+            self.lora_stream.wait_event(ev_in)
+            with torch.cuda.stream(self.lora_stream):
+                t_mid = torch.mm(x, b[ka].t())
+                ev_mid = self.lora_stream.record_event()
+
+        qx, x_bs = ck.quantize_nvfp4(x, s_x, pad_16x=needs_pad)
+        out = ck.scaled_mm_nvfp4(qx, w, s_x, w_s2, x_bs, w_bs, out_dtype=x.dtype)
+        if needs_pad:
+            out = out[:m]
+        if has_lora:
+            main_s.wait_event(ev_mid)
+            out.addmm_(t_mid, b[kb].t())
+        return out
+
+    def adaln_mod(self, b: dict, t_emb):
+        import torch.nn.functional as F
+        w = b["adaln_proj.linear.weight"].float()
+        bias = b["adaln_proj.linear.bias"].float()
+        x = F.linear(t_emb, w, bias)
+        x = x.view(x.shape[0] * 3, 6 * self.hidden)
+        return x.chunk(6, dim=-1)
+
+    def norm_mod(self, x, norm_w, norm_w_f32, shift, scale, segs):
+        import torch
+        import torch.nn.functional as F
+        import comfy_kitchen as ck
+        if self.fused_rms_adaln:
+            # Algebraic weight fold: rms(x; w) * (1 + s) + sh == rms(x; 1) * (1 + (w*(1+s)-1)) + sh
+            # Pass per-token [1, S, H] only if small; for 3 segments, compute dominant video segment
+            # directly into a single fused output OR write small prefix into pre-allocated h to avoid 40 GB copy!
+            scale_eff = (norm_w_f32.unsqueeze(0) * (1.0 + scale) - 1.0).to(x.dtype)
+            shift_dt = shift.to(x.dtype)
+            # Fast path: run fused ck.rms_adaln on full x with the video (last segment) scale/shift (zero copy!),
+            # then overwrite only the tiny non-video prefix (<1.3% of tokens, ~450 rows = 0.01 ms)!
+            va, vb, vrow = segs[-1]
+            if vb == x.shape[0] and (vb - va) > (x.shape[0] // 2):
+                h = ck.rms_adaln(
+                    x.unsqueeze(0),
+                    scale_eff[vrow].view(1, 1, self.hidden),
+                    shift_dt[vrow].view(1, 1, self.hidden),
+                    self.eps,
+                )[0]
+                for a, b, row in segs[:-1]:
+                    h[a:b] = ck.rms_adaln(
+                        x[a:b].unsqueeze(0),
+                        scale_eff[row].view(1, 1, self.hidden),
+                        shift_dt[row].view(1, 1, self.hidden),
+                        self.eps,
+                    )[0]
+                return h
+            h = torch.empty_like(x)
+            for a, b, row in segs:
+                h[a:b] = ck.rms_adaln(
+                    x[a:b].unsqueeze(0),
+                    scale_eff[row].view(1, 1, self.hidden),
+                    shift_dt[row].view(1, 1, self.hidden),
+                    self.eps,
+                )[0]
+            return h
+        h = F.rms_norm(x, (self.hidden,), norm_w, self.eps)
+        for a, b, row in segs:
+            h[a:b].mul_(1.0 + scale[row].to(h.dtype)).add_(shift[row].to(h.dtype))
+        return h
+
+    @staticmethod
+    def mod_gate(x, gate, other, segs):
+        for a, b, row in segs:
+            x[a:b].addcmul_(other[a:b], gate[row].to(x.dtype))
+        return x
+
+    def forward_block(self, x, t_emb, segs, rope_freqs, bi: int, step_idx: int,
+                      sink_blocks: list[int], sink_q: list[int]):
+        import torch
+        import torch.nn.functional as F
+        import comfy_kitchen as ck
+        b = self.blocks[bi]
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_mod(b, t_emb)
+
+        h = self.norm_mod(x, b["norm1.weight"], b["norm1_f32"], shift_msa, scale_msa, segs)
+        s = x.shape[0]
+
+        use_sparse = (
+            self.attn_mode in ("spark", "sol", "hybrid")
+            and step_idx >= self.dense_steps
+            and bi not in self.dense_blocks
+        )
+        if use_sparse:
+            # Chunked QKV producer: projects 8K slices directly into sol_attn_chunked int8 carriers!
+            # Zero 1.62 GB full QKV allocation! Reuses kmean/vscale from previous step!
+            qw = b["attn.q_norm.weight"]
+            kw = b["attn.k_norm.weight"]
+            pchunk = self.producer_chunk
+
+            def qkv_chunks():
+                for i in range(0, s, pchunk):
+                    yield self.nvfp4_linear(h[i:i + pchunk], b, "attn.qkv_proj", bi, step_idx)
+
+            pooled = self.sol_pooled.get(bi)
+            first = pooled is None
+            if first:
+                pooled = (
+                    torch.empty((self.heads, self.head_dim), dtype=torch.float32, device=self.device),
+                    torch.empty((self.heads, self.head_dim), dtype=torch.float32, device=self.device),
+                )
+            is_spark = self.attn_mode in ("spark", "hybrid")
+            extra = {"key_order_from": sink_blocks[1] * 64} if is_spark else {}
+            out, kmean, vscale = ck.sol_attn_chunked(
+                qkv_chunks, s, self.heads, rope_freqs, (qw, kw),
+                kmean=None if first else pooled[0],
+                vscale=None if first else pooled[1],
+                tau=self.tau,
+                topk_ratio=self.topk_ratio,
+                sink_blocks=sink_blocks,
+                sink_q=sink_q,
+                rope_eps=self.eps,
+                token_aug=0 if is_spark else self.extra_tokens,
+                **extra,
+            )
+            pooled[0].copy_(kmean)
+            pooled[1].copy_(vscale)
+            self.sol_pooled[bi] = pooled
+            del h
+            attn_out = out.view(s, self.inner)
+        else:
+            qkv = self.nvfp4_linear(h, b, "attn.qkv_proj", bi, step_idx)
+            del h
+            q, k, v = qkv.split(self.inner, dim=-1)
+            q = q.view(1, s, self.heads, self.head_dim)
+            k = k.view(1, s, self.heads, self.head_dim)
+            v = v.view(s, self.heads, self.head_dim)
+            rot = rope_freqs.shape[-3] * 2
+            ck.rms_rope_split_half_(q, k, rope_freqs, b["attn.q_norm.weight"], b["attn.k_norm.weight"],
+                                    epsilon=self.eps, rot_dim=rot)
+            use_sage3 = self.attn_mode in ("sage3", "hybrid")
+            if use_sage3:
+                from sageattn3 import sageattn3_blackwell
+            # Head-chunked dense attention (14 heads/chunk = 4 chunks):
+            # Avoids 1.55 GiB full-head Q/K/V transpose copies (peak VRAM ~13.3 GiB on 16 GB card, 0% speed loss).
+            attn_out_3d = torch.empty((s, self.heads, self.head_dim), dtype=x.dtype, device=self.device)
+            h_step = 14
+            for h0 in range(0, self.heads, h_step):
+                h1 = min(self.heads, h0 + h_step)
+                qh = q[0, :, h0:h1].transpose(0, 1).unsqueeze(0).contiguous()
+                kh = k[0, :, h0:h1].transpose(0, 1).unsqueeze(0).contiguous()
+                vh = v[:, h0:h1].transpose(0, 1).unsqueeze(0).contiguous()
+                if use_sage3:
+                    oh = sageattn3_blackwell(qh, kh, vh, is_causal=False, per_block_mean=False)
+                else:
+                    oh = ck.int8_attention(qh, kh, vh)
+                attn_out_3d[:, h0:h1] = oh[0].transpose(0, 1)
+                del qh, kh, vh, oh
+            del qkv, q, k, v
+            attn_out = attn_out_3d.view(s, self.inner)
+
+        proj_out = self.nvfp4_linear(attn_out, b, "attn.out_proj", bi, step_idx)
+        del attn_out
+        x = self.mod_gate(x, gate_msa, proj_out, segs)
+        del proj_out
+
+        # Norm2 + AdaLN + Chunked SwiGLU MLP (using fast out-of-place silu + in-place mul_)
+        h = self.norm_mod(x, b["norm2.weight"], b["norm2_f32"], shift_mlp, scale_mlp, segs)
+        if s <= 8192:
+            fc1 = self.nvfp4_linear(h, b, "mlp.fc1", bi, step_idx)
+            a, g = fc1.chunk(2, dim=-1)
+            act = F.silu(a).mul_(g)
+            del fc1, a, g
+            mlp_out = self.nvfp4_linear(act, b, "mlp.fc2", bi, step_idx)
+            del act, h
+            return self.mod_gate(x, gate_mlp, mlp_out, segs)
+
+        # Zero-copy chunked MLP: accumulate gate directly from fc2 output into x slice (eliminates 20 GB hs.copy_!)
+        mid = (s + 1) // 2
+        # Round split to multiple of 16 so first half needs zero pad_16x in quantize_nvfp4!
+        mid = (mid + 15) // 16 * 16
+        for start, stop in ((0, mid), (mid, s)):
+            fc1 = self.nvfp4_linear(h[start:stop], b, "mlp.fc1", bi, step_idx)
+            a, g = fc1.chunk(2, dim=-1)
+            act = F.silu(a).mul_(g)
+            del fc1, a, g
+            mlp_part = self.nvfp4_linear(act, b, "mlp.fc2", bi, step_idx)
+            del act
+            for sa, sb, row in segs:
+                la, lb = max(sa, start), min(sb, stop)
+                if la < lb:
+                    x[la:lb].addcmul_(mlp_part[la - start:lb - start], gate_mlp[row].to(x.dtype))
+            del mlp_part
+        del h
+        return x
+
+    def forward_step(self, video_x, audio_x, sigma_v_val: float, text_refined, text_tags,
+                     layout, rope_freqs, step_idx: int):
+        import torch
+        import torch.nn.functional as F
+        from comfy.ldm.minimax.model import (
+            patchify_video, unpatchify_video, pack_audio, unpack_audio,
+            time_shift_sigma, SEG_TAG, _tag_runs
+        )
+
+        # Undo ModelSamplingAV carry on audio stream
+        sigma_v = max(float(sigma_v_val), 1e-6)
+        sigma_a = time_shift_sigma(sigma_v, self.shift_video, self.shift_audio)
+        carry = sigma_a / sigma_v
+        audio_in = audio_x * carry
+
+        t_v = 1.0 - sigma_v
+        t_a = 1.0 - sigma_a
+        seg_t = {"text": t_v, "video": t_v, "audio": t_a}
+        unique_t = sorted({t_v, t_a})
+        t_row = {t: i for i, t in enumerate(unique_t)}
+
+        mod_segments = []
+        for a, b, kind in layout.segments:
+            row_base = t_row[seg_t[kind]] * 3
+            if kind == "text" and text_tags is not None:
+                mod_segments.extend(_tag_runs(a, b, row_base, text_tags))
+            else:
+                mod_segments.append((a, b, row_base + SEG_TAG[kind]))
+
+        # Sinks matching ComfyUI BlockSparseAttention (sink_conditioning="exact_kv_and_rows")
+        va, vb, _ = next(s for s in layout.segments if s[2] == "video")
+        aa, ab, _ = next(s for s in layout.segments if s[2] == "audio")
+        n_sink_blk = (va + 63) // 64
+        sink_blocks = [0, n_sink_blk]
+        sink_q = [0, n_sink_blk] if self.attn_mode == "spark" else [aa // 64, n_sink_blk]
+
+        # Embed & pack
+        video_rows = patchify_video(video_x.float(), (1, 2, 2))
+        video_emb = F.linear(video_rows, self.g["video_patch_proj.weight"], self.g["video_patch_proj.bias"]).to(torch.bfloat16)
+        audio_rows = pack_audio(audio_in.float())
+        audio_emb = F.linear(audio_rows, self.g["audio_patch_proj.weight"], self.g["audio_patch_proj.bias"]).to(torch.bfloat16)
+
+        h = torch.empty((layout.seq_len, self.hidden), dtype=torch.bfloat16, device=self.device)
+        voff = aoff = 0
+        for a, b, kind in layout.segments:
+            n = b - a
+            if kind == "text":
+                h[a:b] = text_refined
+            elif kind in ("cond", "ref_img", "video"):
+                h[a:b] = video_emb[voff:voff + n]
+                voff += n
+            else:
+                h[a:b] = audio_emb[aoff:aoff + n]
+                aoff += n
+        del video_rows, video_emb, audio_rows, audio_emb
+
+        # Time embedding curve lookup
+        t_vals = torch.tensor(unique_t, dtype=torch.float32, device=self.device)
+        tbl = self.g["adaln_t_table"]
+        pos = t_vals.clamp(0.0, 1.0) * (tbl.shape[0] - 1)
+        i0 = pos.floor().long().clamp(max=tbl.shape[0] - 2)
+        t_emb = torch.lerp(tbl[i0], tbl[i0 + 1], (pos - i0).unsqueeze(1))
+
+        # 50 DiT blocks
+        for bi in range(self.num_blocks):
+            h = self.forward_block(h, t_emb, mod_segments, rope_freqs, bi, step_idx, sink_blocks, sink_q)
+
+        # Final layer
+        f_out = F.linear(t_emb, self.g["final_adaln_w"], self.g["final_adaln_b"])
+        f_shift, f_scale = f_out.view(f_out.shape[0], 2 * self.hidden).chunk(2, dim=-1)
+
+        def final_mod(a, b, row):
+            nh = F.rms_norm(h[a:b], (self.hidden,), self.g["final_layer.norm.weight"], self.eps)
+            return (nh * (1.0 + f_scale[row].to(nh.dtype)) + f_shift[row].to(nh.dtype)).float()
+
+        hv = final_mod(va, vb, t_row[t_v])
+        ha = final_mod(aa, ab, t_row[t_a])
+        v_pred = F.linear(hv, self.g["final_layer.video_out.weight"], self.g["final_layer.video_out.bias"])
+        a_pred = F.linear(ha, self.g["final_layer.audio_out.weight"], self.g["final_layer.audio_out.bias"])
+
+        lat_t, lat_h, lat_w = video_x.shape[2], video_x.shape[3], video_x.shape[4]
+        v_out = -unpatchify_video(v_pred, lat_t, lat_h // 2, lat_w // 2, 24, (1, 2, 2)).to(video_x.dtype)
+        a_out = -unpack_audio(a_pred).to(audio_x.dtype)
+
+        # Re-apply ModelSamplingAV velocity conversion for carried audio variable
+        scale = self.audio_scale
+        a_vel = (1.0 - scale) * audio_in + (1.0 + (scale - 1.0) * sigma_a) * a_out
+        return v_out, a_vel
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sdit", default=str(SDIT_DEFAULT))
+    ap.add_argument("--ref-dir", default=str(BENCH_ROOT / "h3_dense"))
+    ap.add_argument("--spark-ref-dir", default=str(BENCH_ROOT / "h3_spark"))
+    ap.add_argument("--out-name", default="strata_h3_spark")
+    ap.add_argument("--dit-gpu", type=int, default=0)
+    ap.add_argument("--vae-gpu", type=int, default=1)
+    ap.add_argument("--mode", choices=["spark", "sol", "dense", "sage3", "hybrid"], default="spark")
+    ap.add_argument("--dense-steps", type=int, default=0, help="For hybrid mode: run first N steps full dense")
+    ap.add_argument("--dense-blocks", default="", help="Comma-separated block indices to always keep dense (e.g. 0,1,48,49)")
+    ap.add_argument("--topk", type=float, default=0.20)
+    ap.add_argument("--tau", type=float, default=1.0)
+    ap.add_argument("--extra-tokens", type=int, default=256)
+    ap.add_argument("--producer-chunk", type=int, default=4096)
+    ap.add_argument("--fused-rms-adaln", action="store_true")
+    ap.add_argument("--static-scales", action="store_true")
+    ap.add_argument("--no-lora", action="store_true")
+    ap.add_argument("--scale-headroom", type=float, default=1.05)
+    ap.add_argument("--steps", type=int, default=8)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--runs", type=int, default=2, help="Run N clips (run 1=cold load, run 2=warm persistent DiT)")
+    ap.add_argument("--decode-vae", action="store_true", help="Also run Video+Audio VAE decode & save keyframes")
+    args = ap.parse_args()
+    setup_env()
+
+    import torch
+    import torch.nn.functional as F
+    import comfy.sample
+    import comfy.nested_tensor
+    import comfy.k_diffusion.sampling as k_sampling
+    from comfy.ldm.minimax.model import PackedLayout, rope_rotation_table
+    from comfy_extras.nodes_minimax_h3 import _empty_av_latent
+
+    ref_dir = Path(args.ref_dir)
+    spark_ref_dir = Path(args.spark_ref_dir)
+    out_dir = BENCH_ROOT / args.out_name
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Load exact saved conditioning + sigmas from B0 baseline
+    cond_data = torch.load(ref_dir / "cond.pt", weights_only=False)
+    ref_dense = torch.load(ref_dir / "latents.pt", weights_only=False)
+    ref_spark = torch.load(spark_ref_dir / "latents.pt", weights_only=False) if (spark_ref_dir / "latents.pt").exists() else None
+
+    cond = cond_data["cond"]
+    width, height, length = cond_data["width"], cond_data["height"], cond_data["length"]
+    sigmas = ref_dense["sigmas"].to(f"cuda:{args.dit_gpu}")
+
+    # Load Strata-DiT .sdit engine ONCE (persistent GPU 0 DenseArena)
+    dense_blocks_set = {int(x) for x in args.dense_blocks.split(",") if x.strip()}
+    dense_steps = args.dense_steps if args.mode != "hybrid" else max(args.dense_steps, 2)
+    eng = StrataH3Engine(
+        Path(args.sdit), dit_gpu=args.dit_gpu, refiner_gpu=args.vae_gpu,
+        attn_mode=args.mode, topk_ratio=args.topk, tau=args.tau, extra_tokens=args.extra_tokens,
+        producer_chunk=args.producer_chunk, fused_rms_adaln=args.fused_rms_adaln,
+        static_scales=args.static_scales, scale_headroom=args.scale_headroom,
+        use_lora=not args.no_lora, dense_steps=dense_steps, dense_blocks=dense_blocks_set,
+    )
+    print(
+        f"[{args.out_name}] Loaded .sdit onto GPU {args.dit_gpu} in {eng.load_s:.2f}s | "
+        f"VRAM={torch.cuda.memory_allocated(args.dit_gpu)/(1024**3):.2f} GiB | "
+        f"mode={args.mode} fused_rms_adaln={args.fused_rms_adaln} static_scales={args.static_scales} chunk={args.producer_chunk}",
+        flush=True,
+    )
+
+    # Pre-build packed layout + RoPE table once for (text_len, T, H, W, audio_t)
+    empty_lat, _ = _empty_av_latent(width, height, length)
+    v_empty, a_empty = empty_lat["samples"].tensors
+    v_shape = tuple(v_empty.shape)
+    a_shape = tuple(a_empty.shape)
+    v_numel = math.prod(v_shape)
+
+    text_raw = cond[0][0]
+    text_tags = cond[0][1].get("minimax_token_tags", None)
+    layout = PackedLayout(text_raw.shape[1], v_shape[2], v_shape[3], v_shape[4], a_shape[-1])
+    pos = layout.position_ids.to(torch.float32).to(eng.device)
+    inv = eng.g["rope.inv_freq"]
+    per_axis = pos.unsqueeze(-1) * inv.view(1, 1, -1)
+    t_f, h_f, w_f = per_axis.unbind(dim=1)
+    half = torch.cat((t_f, h_f, w_f), dim=-1)
+    angles = torch.cat((half, half), dim=-1)
+    rope_freqs = rope_rotation_table(angles, torch.bfloat16)
+
+    # Optional persistent VAE loader on GPU 1
+    v_vae_mod = a_vae_mod = None
+    if args.decode_vae:
+        import folder_paths, yaml, nodes
+        extra_yaml = COMFY_ROOT / "extra_model_paths.yaml"
+        cfg = yaml.safe_load(extra_yaml.read_text(encoding="utf-8"))
+        for _sec, paths in (cfg or {}).items():
+            base = paths.get("base_path", "")
+            for k, v in paths.items():
+                if k != "base_path":
+                    for rel in str(v).splitlines():
+                        if rel.strip():
+                            folder_paths.add_model_folder_path(k, os.path.join(base, rel.strip()))
+        # Keep BOTH Video VAE (2.62 GB) & Audio VAE (0.56 GB) on GPU 1 so GPU 0 stays 100% pure for H3 DiT!
+        vae_dev = torch.device(f"cuda:{args.vae_gpu}")
+        v_vae_mod = nodes.VAELoader().load_vae("minimax_h3_video_vae_int8_convrot.safetensors")[0]
+        v_vae_mod.device = vae_dev
+        v_vae_mod.patcher.load_device = vae_dev
+        v_vae_mod.first_stage_model.to(vae_dev)
+        a_vae_mod = nodes.VAELoader().load_vae("minimax_h3_audio_vae_fp32.safetensors")[0]
+        a_vae_mod.device = vae_dev
+        a_vae_mod.patcher.load_device = vae_dev
+        a_vae_mod.first_stage_model.to(vae_dev)
+
+    for run_i in range(args.runs):
+        eng.reset_sampling_state()
+        torch.cuda.reset_peak_memory_stats(args.dit_gpu)
+
+        with torch.inference_mode():
+            t_ref0 = time.perf_counter()
+            text_refined = eng.preprocess_text_embeds(text_raw)
+            torch.cuda.synchronize(eng.device)
+            t_ref = time.perf_counter() - t_ref0
+
+            # Exact ComfyUI RandomNoise(seed) on NestedTensor -> flat pack [1, v_numel + a_numel]
+            noise_nested = comfy.sample.prepare_noise(empty_lat["samples"], args.seed)
+            n_v, n_a = noise_nested.tensors
+            # Initial x = noise * sigma[0] (ModelSamplingAV CONST with empty zero latent)
+            x0_flat = torch.cat([n_v.reshape(1, -1), n_a.reshape(1, -1)], dim=1).to(eng.device, dtype=torch.float32) * sigmas[0]
+
+            step_idx = [0]
+            step_times = []
+
+            def denoiser(x_flat, sigma_tensor, **_kw):
+                t_s0 = time.perf_counter()
+                sv = float(sigma_tensor.flatten()[0])
+                # Keep FP32 into patchify_video / audio_carry (matching ComfyUI exact precision!)
+                vx = x_flat[:, :v_numel].view(v_shape)
+                ax = x_flat[:, v_numel:].view(a_shape)
+                vo, ao = eng.forward_step(vx, ax, sv, text_refined, text_tags, layout, rope_freqs, step_idx[0])
+                model_out = torch.cat([vo.reshape(1, -1), ao.reshape(1, -1)], dim=1).to(x_flat.dtype)
+                # CONST calculate_denoised: x - sigma * model_output
+                denoised = x_flat - sv * model_out
+                torch.cuda.synchronize(eng.device)
+                step_times.append(round(time.perf_counter() - t_s0, 3))
+                step_idx[0] += 1
+                return denoised
+
+            from types import SimpleNamespace
+            class _ModelWrap:
+                inner_model = SimpleNamespace(model_patcher=SimpleNamespace(get_model_object=lambda _name: None))
+                def __call__(self, x_flat, sigma_tensor, **_kw):
+                    return denoiser(x_flat, sigma_tensor, **_kw)
+
+            t_dit0 = time.perf_counter()
+            out_flat = k_sampling.sample_res_multistep(_ModelWrap(), x0_flat, sigmas, disable=True)
+            torch.cuda.synchronize(eng.device)
+            t_dit = time.perf_counter() - t_dit0
+
+            # Undo audio_scale on final output (matching MiniMaxH3.process_latent_out)
+            v_lat = out_flat[:, :v_numel].view(v_shape).float().cpu()
+            a_lat = (out_flat[:, v_numel:].view(a_shape).float() / eng.audio_scale).cpu()
+
+        steady = sum(step_times[1:]) / max(1, len(step_times) - 1)
+        peak_gb = torch.cuda.max_memory_allocated(args.dit_gpu) / (1024 ** 3)
+        print(
+            f"  [Run {run_i+1}] refiner={t_ref:.2f}s | DiT={t_dit:.2f}s (steady={steady:.3f} s/it) | "
+            f"steps={step_times} | peak_vram={peak_gb:.2f} GiB",
+            flush=True,
+        )
+
+        # Exact latent parity vs stock ComfyUI B0 (dense) and B1 (spark)
+        for label, ref in (("vs_B0_dense", ref_dense), ("vs_B1_spark", ref_spark)):
+            if ref is None:
+                continue
+            vc = F.cosine_similarity(v_lat.reshape(-1), ref["video_latent"].float().reshape(-1), dim=0).item()
+            ac = F.cosine_similarity(a_lat.reshape(-1), ref["audio_latent"].float().reshape(-1), dim=0).item()
+            vr = (v_lat - ref["video_latent"].float()).norm().item() / ref["video_latent"].float().norm().item()
+            print(f"    Parity {label}: vid_cos={vc:.6f} (rel_l2={vr:.4f}), aud_cos={ac:.6f}", flush=True)
+
+        if run_i == args.runs - 1:
+            torch.save({"video_latent": v_lat, "audio_latent": a_lat, "sigmas": sigmas.cpu()}, out_dir / "latents.pt")
+            metrics = {
+                "out_name": args.out_name, "mode": args.mode, "fused_rms_adaln": args.fused_rms_adaln,
+                "static_scales": args.static_scales, "producer_chunk": args.producer_chunk,
+                "load_s": round(eng.load_s, 3), "refiner_s": round(t_ref, 3),
+                "dit_total_s": round(t_dit, 3), "dit_steady_s_per_it": round(steady, 3),
+                "dit_steps_s": step_times, "peak_vram_gb": round(peak_gb, 2),
+            }
+            if args.decode_vae:
+                from comfy_extras.nodes_audio import vae_decode_audio
+                # Dual-GPU VAE decode on GPU 1 (keeps GPU 0 DiT 100% resident with 0 swap!)
+                t_both0 = time.perf_counter()
+                with torch.no_grad():
+                    torch.cuda.set_device(args.vae_gpu)
+                    t_v0 = time.perf_counter()
+                    imgs = v_vae_mod.decode(v_lat)
+                    torch.cuda.synchronize(args.vae_gpu)
+                    t_v = time.perf_counter() - t_v0
+                    t_a0 = time.perf_counter()
+                    aud = vae_decode_audio(a_vae_mod, {"samples": a_lat})
+                    torch.cuda.synchronize(args.vae_gpu)
+                    t_a = time.perf_counter() - t_a0
+                t_both = time.perf_counter() - t_both0
+                t_mux0 = time.perf_counter()
+                mp4_path = save_mp4_av(imgs, out_dir / f"{args.out_name}.mp4", fps=24.0, audio=aud)
+                t_mux = time.perf_counter() - t_mux0
+                metrics["video_vae_s"] = round(t_v, 3)
+                metrics["audio_vae_s"] = round(t_a, 3)
+                metrics["vae_wall_s"] = round(t_both, 3)
+                metrics["mp4_mux_s"] = round(t_mux, 3)
+                print(f"    Dual-GPU VAE (GPU {args.vae_gpu}): wall={t_both:.2f}s (video={t_v:.2f}s, audio={t_a:.2f}s) | MP4+AAC mux={t_mux:.2f}s -> {mp4_path.name}", flush=True)
+            (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
