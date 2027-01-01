@@ -858,20 +858,35 @@ class StudioRuntime:
                 total_vae_a_s += ta
                 next_keyframes = [tail_kf] if tail_kf is not None else None
 
-                # Stitch video + stereo audio seamlessly across the exact 5-frame anchor overlap!
+                # Seamless seam splice:
+                # 1) Hard cut after the 5 exact anchor frames (NO 5-frame crossfade -> eliminates fast-motion foot ghosting!).
+                # 2) Per-RGB-channel gain+offset exposure calibration from the 5 anchor frames (eliminates 5s brightness jump!).
+                # 3) Short 30 ms stereo audio boundary crossfade (eliminates click/pop without 208 ms double-echo!).
                 aud_sr = int(seg_aud["sample_rate"])
                 seg_wf = seg_aud["waveform"].float().cpu()
                 if all_imgs is None:
                     all_imgs = seg_imgs
                     all_wf = seg_wf
                 else:
-                    bw = torch.linspace(0.0, 1.0, ov_frames + 2)[1:-1].view(ov_frames, 1, 1, 1)
-                    v_blend = all_imgs[-ov_frames:] * (1.0 - bw) + seg_imgs[:ov_frames] * bw
-                    all_imgs = torch.cat([all_imgs[:-ov_frames], v_blend, seg_imgs[ov_frames:]], dim=0)
+                    ref_ov = all_imgs[-ov_frames:].float()
+                    cur_ov = seg_imgs[:ov_frames].float()
+                    ref_m = ref_ov.mean(dim=(0, 1, 2), keepdim=True)
+                    cur_m = cur_ov.mean(dim=(0, 1, 2), keepdim=True)
+                    ref_s = ref_ov.std(dim=(0, 1, 2), keepdim=True).clamp(min=1e-4)
+                    cur_s = cur_ov.std(dim=(0, 1, 2), keepdim=True).clamp(min=1e-4)
+                    gain = (ref_s / cur_s).clamp(0.88, 1.12)
+                    bias = (ref_m - cur_m * gain).clamp(-0.06, 0.06)
+                    seg_tail = (seg_imgs[ov_frames:].float() * gain + bias).clamp(0.0, 1.0).to(all_imgs.dtype)
+                    all_imgs = torch.cat([all_imgs, seg_tail], dim=0)
+
                     ov_s = min(round(aud_sr * ov_frames / 24.0), all_wf.shape[-1], seg_wf.shape[-1])
-                    aw = torch.linspace(0.0, 1.0, ov_s).view(1, 1, ov_s)
-                    a_blend = all_wf[..., -ov_s:] * (1.0 - aw) + seg_wf[..., :ov_s] * aw
-                    all_wf = torch.cat([all_wf[..., :-ov_s], a_blend, seg_wf[..., ov_s:]], dim=-1)
+                    fade_s = min(round(aud_sr * 0.03), ov_s, seg_wf.shape[-1] - ov_s)
+                    if fade_s > 16:
+                        aw = torch.linspace(0.0, 1.0, fade_s).view(1, 1, fade_s)
+                        a_blend = all_wf[..., -fade_s:] * (1.0 - aw) + seg_wf[..., ov_s - fade_s:ov_s] * aw
+                        all_wf = torch.cat([all_wf[..., :-fade_s], a_blend, seg_wf[..., ov_s:]], dim=-1)
+                    else:
+                        all_wf = torch.cat([all_wf, seg_wf[..., ov_s:]], dim=-1)
 
         out_mp4 = None
         media_url = None

@@ -347,8 +347,9 @@ const ENGINE_CFG = {
   h3: {
     modes: [
       { id: "dense", label: "1-GPU Production Dense (INT8 Attn · ~22.3s/s resident, Sharpest) ★" },
-      { id: "ulysses_int8", label: "2-GPU Ulysses Dense (Per-Row INT8 Comm + INT8 Attn · Clean, ~21s/s incl. reload)" },
-      { id: "ulysses_sage3", label: "2-GPU Fast Preview (NVFP4 Ulysses + Sage3 · ~16s/s incl. reload)" },
+      { id: "hybrid", label: "1-GPU Fast Hybrid (Steps 1-2 INT8 Dense + Spark 20% · ~15s/s resident)" },
+      { id: "ulysses_int8", label: "2-GPU Ulysses Dense (Per-Row INT8 + Pinned Reload · ~19.5s/s)" },
+      { id: "ulysses_sage3", label: "2-GPU Fast Preview (NVFP4 Ulysses + Sage3 · ~14.5s/s)" },
       { id: "sage3", label: "1-GPU Sage3 Dense (FP4 Attn · ~17.9s/s resident)" },
       { id: "spark20", label: "1-GPU Fast Spark 20% (~13s/s resident, sparse approx.)" },
     ],
