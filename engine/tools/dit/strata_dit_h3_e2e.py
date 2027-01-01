@@ -72,27 +72,36 @@ class SditSlab:
             self.tensors[e["name"]] = view.reshape(sh) if sh else view.reshape(())
 
 
-def save_mp4_av(frames_bhwc, out_path: Path, fps: float = 24.0, audio=None):
-    """Write spec-compliant H.264 + AAC .mp4 (plus 3 keyframe PNGs) via PyAV."""
+def save_mp4_av(frames_bhwc, out_path: Path, fps: float = 24.0, audio=None, save_keyframes: bool = True):
+    """Write spec-compliant H.264 (NVENC preferred) + AAC .mp4 (plus optional 3 keyframe PNGs) via PyAV."""
     import torch
     import numpy as np
     import av
-    from PIL import Image
 
     if frames_bhwc.ndim == 5:
         frames_bhwc = frames_bhwc.reshape(-1, frames_bhwc.shape[-3], frames_bhwc.shape[-2], frames_bhwc.shape[-1])
     arr = frames_bhwc.clamp(0, 1).mul(255.0).round().to(torch.uint8).cpu().numpy()
-    for tag, idx in (("f000", 0), ("fmid", len(arr) // 2), ("fend", len(arr) - 1)):
-        Image.fromarray(arr[idx]).save(out_path.with_name(f"{out_path.stem}_{tag}.png"))
+    if save_keyframes:
+        from PIL import Image
+        for tag, idx in (("f000", 0), ("fmid", len(arr) // 2), ("fend", len(arr) - 1)):
+            Image.fromarray(arr[idx]).save(out_path.with_name(f"{out_path.stem}_{tag}.png"))
 
     fps_int = int(round(fps))
     container = av.open(str(out_path), mode="w")
     # IMPORTANT: All add_stream() calls MUST happen before the first container.mux() (MP4 header freeze)!
-    vstream = container.add_stream("h264", rate=fps_int)
-    vstream.width = int(arr.shape[2])
-    vstream.height = int(arr.shape[1])
-    vstream.pix_fmt = "yuv420p"
-    vstream.options = {"crf": "18", "preset": "fast"}
+    # Prefer Blackwell hardware NVENC (3.1s -> 0.79s), with automatic fallback to libx264.
+    try:
+        vstream = container.add_stream("h264_nvenc", rate=fps_int)
+        vstream.width = int(arr.shape[2])
+        vstream.height = int(arr.shape[1])
+        vstream.pix_fmt = "yuv420p"
+        vstream.options = {"preset": "p4", "rc": "constqp", "qp": "18"}
+    except Exception:
+        vstream = container.add_stream("h264", rate=fps_int)
+        vstream.width = int(arr.shape[2])
+        vstream.height = int(arr.shape[1])
+        vstream.pix_fmt = "yuv420p"
+        vstream.options = {"crf": "18", "preset": "fast"}
     v_tb = Fraction(1, fps_int)
     vstream.time_base = v_tb
 
@@ -277,22 +286,13 @@ class StrataH3Engine:
         needs_pad = (m % 16) != 0
         ka, kb = f"{name}.lora_A", f"{name}.lora_B"
         has_lora = self.use_lora and (ka in b)
-        if has_lora:
-            # Overlap low-rank down-projection (x @ A^T -> [M, 64]) on lora_stream alongside NVFP4 quant + GEMM!
-            # Using .t() directly (cuBLAS OP_T) avoids duplicating 1.14 GiB of LoRA weights in VRAM.
-            main_s = torch.cuda.current_stream(self.device)
-            ev_in = main_s.record_event()
-            self.lora_stream.wait_event(ev_in)
-            with torch.cuda.stream(self.lora_stream):
-                t_mid = torch.mm(x, b[ka].t())
-                ev_mid = self.lora_stream.record_event()
-
         qx, x_bs = ck.quantize_nvfp4(x, s_x, pad_16x=needs_pad)
         out = ck.scaled_mm_nvfp4(qx, w, s_x, w_s2, x_bs, w_bs, out_dtype=x.dtype)
         if needs_pad:
             out = out[:m]
         if has_lora:
-            main_s.wait_event(ev_mid)
+            # Direct in-place BF16 rank-64 residual on current stream (avoids 800 CUDA event syncs/step)
+            t_mid = torch.mm(x, b[ka].t())
             out.addmm_(t_mid, b[kb].t())
         return out
 

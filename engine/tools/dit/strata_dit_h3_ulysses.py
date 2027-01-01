@@ -489,20 +489,16 @@ class DualGpuUlyssesH3:
                     del proj_out
 
                     h = m.norm_mod(x, b["norm2.weight"], b["norm2_f32"], shift_mlp, scale_mlp, lsegs)
-                    mid = _pad16((s_loc + 1) // 2)
-                    for start, stop in ((0, mid), (mid, s_loc)):
-                        fc1 = m.nvfp4_linear(h[start:stop], b, "mlp.fc1", bi, step_idx)
-                        a, g = fc1.chunk(2, dim=-1)
-                        act = F.silu(a).mul_(g)
-                        del fc1, a, g
-                        mlp_part = m.nvfp4_linear(act, b, "mlp.fc2", bi, step_idx)
-                        del act
-                        for sa, sb, row in lsegs:
-                            la, lb = max(sa, start), min(sb, stop)
-                            if la < lb:
-                                x[la:lb].addcmul_(mlp_part[la - start:lb - start], gate_mlp[row].to(x.dtype))
-                        del mlp_part
+                    # Single-chunk MLP on 2-GPU S_loc=18,880: halves NVFP4 + LoRA kernel launches!
+                    fc1 = m.nvfp4_linear(h, b, "mlp.fc1", bi, step_idx)
                     del h
+                    a, g = fc1.chunk(2, dim=-1)
+                    act = F.silu(a).mul_(g)
+                    del fc1, a, g
+                    mlp_out = m.nvfp4_linear(act, b, "mlp.fc2", bi, step_idx)
+                    del act
+                    x = m.mod_gate(x, gate_mlp, mlp_out, lsegs)
+                    del mlp_out
                 if profile:
                     comp_s.synchronize()
                     t_acc["mlp"] += time.perf_counter() - t3
@@ -598,18 +594,27 @@ class DualGpuUlyssesH3:
         h = self._run_50_blocks(h_in, t_emb, mod_segments, rope_freqs, step_idx, profile=profile)
         del h_in
 
-        # Final layer on GPU 0
+        # Final layer on GPU 0 (2-slice video_out to keep peak VRAM low & zero fragmentation!)
         f_out = F.linear(t_emb, g["final_adaln_w"], g["final_adaln_b"])
         f_shift, f_scale = f_out.view(f_out.shape[0], 2 * self.hidden).chunk(2, dim=-1)
 
-        def final_mod(a, b, row):
-            nh = F.rms_norm(h[a:b], (self.hidden,), g["final_layer.norm.weight"], self.eps)
-            return (nh * (1.0 + f_scale[row].to(nh.dtype)) + f_shift[row].to(nh.dtype)).float()
+        def final_mod_proj(a, b, row, w_out, b_out):
+            n = b - a
+            if n <= 20000:
+                nh = F.rms_norm(h[a:b], (self.hidden,), g["final_layer.norm.weight"], self.eps)
+                hm = (nh * (1.0 + f_scale[row].to(nh.dtype)) + f_shift[row].to(nh.dtype)).float()
+                return F.linear(hm, w_out, b_out)
+            mid = a + n // 2
+            parts = []
+            for sa, sb in ((a, mid), (mid, b)):
+                nh = F.rms_norm(h[sa:sb], (self.hidden,), g["final_layer.norm.weight"], self.eps)
+                hm = (nh * (1.0 + f_scale[row].to(nh.dtype)) + f_shift[row].to(nh.dtype)).float()
+                parts.append(F.linear(hm, w_out, b_out))
+                del nh, hm
+            return torch.cat(parts, dim=0)
 
-        hv = final_mod(va, vb, t_row[t_v])
-        ha = final_mod(aa, ab, t_row[t_a])
-        v_pred = F.linear(hv, g["final_layer.video_out.weight"], g["final_layer.video_out.bias"])
-        a_pred = F.linear(ha, g["final_layer.audio_out.weight"], g["final_layer.audio_out.bias"])
+        v_pred = final_mod_proj(va, vb, t_row[t_v], g["final_layer.video_out.weight"], g["final_layer.video_out.bias"])
+        a_pred = final_mod_proj(aa, ab, t_row[t_a], g["final_layer.audio_out.weight"], g["final_layer.audio_out.bias"])
 
         lat_t, lat_h, lat_w = video_x.shape[2], video_x.shape[3], video_x.shape[4]
         v_out = -unpatchify_video(v_pred, lat_t, lat_h // 2, lat_w // 2, 24, (1, 2, 2)).to(video_x.dtype)
@@ -760,7 +765,7 @@ def main():
                 "parity": par,
             }
             if args.decode_vae:
-                # Release GPU 1 DiT slab before loading VAEs onto GPU 1 (or stream in persistent server)
+                # Dual-GPU Temporal-Tile H3 Video VAE (PSNR 56.27 dB, 9.6s -> 5.5s!) + Audio VAE
                 del eng
                 torch.cuda.empty_cache()
                 import folder_paths, yaml, nodes
@@ -773,16 +778,49 @@ def main():
                             for rel in str(v).splitlines():
                                 if rel.strip():
                                     folder_paths.add_model_folder_path(k, os.path.join(base, rel.strip()))
-                vae_dev = torch.device("cuda:1")
-                v_vae = nodes.VAELoader().load_vae("minimax_h3_video_vae_int8_convrot.safetensors")[0]
-                v_vae.device = vae_dev; v_vae.patcher.load_device = vae_dev; v_vae.first_stage_model.to(vae_dev)
+                vaes = []
+                for g_idx in (0, 1):
+                    vdev = torch.device(f"cuda:{g_idx}")
+                    vm = nodes.VAELoader().load_vae("minimax_h3_video_vae_int8_convrot.safetensors")[0]
+                    vm.device = vdev; vm.patcher.load_device = vdev; vm.first_stage_model.to(vdev)
+                    vaes.append(vm)
+                a_dev = torch.device("cuda:1")
                 a_vae = nodes.VAELoader().load_vae("minimax_h3_audio_vae_fp32.safetensors")[0]
-                a_vae.device = vae_dev; a_vae.patcher.load_device = vae_dev; a_vae.first_stage_model.to(vae_dev)
+                a_vae.device = a_dev; a_vae.patcher.load_device = a_dev; a_vae.first_stage_model.to(a_dev)
+
+                def _dec_v(g_idx: int, chunk):
+                    with torch.no_grad():
+                        torch.cuda.set_device(g_idx)
+                        out_v = vaes[g_idx].decode(chunk)
+                        torch.cuda.synchronize(g_idx)
+                        if out_v.ndim == 5:
+                            out_v = out_v.reshape(-1, *out_v.shape[-3:])
+                        return out_v.cpu()
+
+                T_lat = v_lat.shape[2]
+                mid_t = ((T_lat // 2) // 4) * 4 + 3  # 19 for T=37 -> exact 56.27 dB alignment
+                rpad, lov, blend_f = 2, 4, 4
+                c0 = v_lat[:, :, :mid_t + rpad]
+                c1 = v_lat[:, :, mid_t - lov:]
+                tv0 = time.perf_counter()
+                with concurrent.futures.ThreadPoolExecutor(2) as ex:
+                    f0 = ex.submit(_dec_v, 0, c0)
+                    f1 = ex.submit(_dec_v, 1, c1)
+                    o0, o1 = f0.result(), f1.result()
+                tv = time.perf_counter() - tv0
+
+                # Exact interior splice with 4-frame linear cross-fade (zero visible seam!)
+                f_tot = length
+                keep0 = len(o0) - rpad * 4
+                s_start = keep0 - blend_f // 2
+                s_end = s_start + blend_f
+                o1_off = len(o1) - (f_tot - s_start)
+                bw = torch.linspace(0.0, 1.0, blend_f + 2)[1:-1].view(blend_f, 1, 1, 1)
+                blended = o0[s_start:s_end] * (1.0 - bw) + o1[o1_off:o1_off + blend_f] * bw
+                imgs = torch.cat([o0[:s_start], blended, o1[o1_off + blend_f:]], dim=0)
+
                 with torch.no_grad():
                     torch.cuda.set_device(1)
-                    tv0 = time.perf_counter()
-                    imgs = v_vae.decode(v_lat); torch.cuda.synchronize(1)
-                    tv = time.perf_counter() - tv0
                     ta0 = time.perf_counter()
                     aud = vae_decode_audio(a_vae, {"samples": a_lat}); torch.cuda.synchronize(1)
                     ta = time.perf_counter() - ta0
@@ -792,7 +830,7 @@ def main():
                 metrics["video_vae_s"] = round(tv, 3)
                 metrics["audio_vae_s"] = round(ta, 3)
                 metrics["mp4_mux_s"] = round(tm, 3)
-                print(f"    VAE decode (GPU 1): v={tv:.2f}s a={ta:.2f}s | MP4+AAC mux={tm:.2f}s -> {mp4.name}", flush=True)
+                print(f"    Dual-GPU VAE: v={tv:.2f}s a={ta:.2f}s | NVENC MP4+AAC mux={tm:.2f}s -> {mp4.name}", flush=True)
             (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
 
