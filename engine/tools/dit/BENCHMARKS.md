@@ -58,6 +58,7 @@ Every optimization step must record: (1) wall-clock & per-phase breakdown, (2) p
 | `H6_nl` | Same `.sdit` w/ `--no-lora` | 2-GPU split | `5.43 + 0.48 s` | `48.99 s` (`5.999 s/it`) | `9.90 s` | `64.80 s` | `13.67 GiB` | `vs B1_nl: ~0.964` |
 | **`H7_sage3`** | **`+ SageAttention3 (sm_120a FP4 Dense, 14-head chunk) + mmap (5.82 s) + exact BF16 LoRA + MP4/AAC`** | **100% Full Dense (`sage3`, zero Spark)** | **`5.82 s` load / `0.00 s` cache hit** | **`82.01 s` (`10.16–10.19 s/it`)** | **`9.87 s` + `2.90 s` mux** | **`94.78 s` *(cache hit)* / `100.6 s` *(cold TE)*** | **`14.13 GiB`** | **100% Full Dense, 0% stoch-round noise; `1.31×` DiT (`-25.6 s`) & `1.33×` warm E2E vs `B0` (`18.3 s / s_video` 1-GPU, `~9.2 s/s` 2-GPU batch)** |
 | `H7_spark` | `H6_lora` + `mmap (5.96 s)` + dual-stream LoRA + MP4/AAC | 2-GPU split Spark 20% | `5.96 s` load / `0.39 s` refiner | **`54.82 s` (`6.777 s/it`)** | `9.47 s` + `2.89 s` mux | **`67.18 s` *(cache hit)*** | `13.71 GiB` | identical to `H6_lora` (`-0.07 s` vs serial LoRA — confirms RTX 5070 Ti SMs already 98.8% saturated at `M=37,751`) |
+| **`H8_ul_nvfp4all`** | **`2-GPU Sequence-Parallel + 7-Chunk Pipelined NVFP4 Ulysses + SageAttention3 (default_stream, exact BF16 LoRA)`** | **2-GPU 100% Full Dense (`sage3`, zero Spark)** | **`8.44 s` parallel load / `0.00 s` cache hit** | **`59.28 s` (`7.353–7.377 s/it`)** | **`9.79 s` + `3.13 s` mux** | **`72.20 s` *(cache hit)* / `69.07 s` *(no mux)*** | **`13.32 / 13.05 GiB`** | **bit-exact across runs; `vid_cos=0.8258` vs `H7_sage3`, `0.7181` vs `B0` (same as 1-GPU `H7_sage3`); `1.81×` DiT vs `B0` (`11.47 s/s` DiT, `13.97 s/s` full E2E — beats stock ComfyUI Spark 20% `B1` while 100% Full Dense!)** |
 
 ---
 
@@ -90,5 +91,9 @@ Every optimization step must record: (1) wall-clock & per-phase breakdown, (2) p
   - `--gpu-plan`: Zero-load JSON VRAM & Blackwell `sm_120` pre-flight check across GPU 0 / GPU 1.
   - Startup (`--engine wan22`): **`4.86 s`** dual-GPU parallel `mmap` load (`7.81 GiB` GPU 0 + `8.04 GiB` GPU 1).
   - Live HTTP smoke test: Call 1 (`sage3` Full Dense) = **`27.11 s`** wall (`5.06 s` H.264 MP4); Call 2 (`spark15`, zero-reload mode switch) = **`cond_cache_hit: true` (`te_s: 0.000 s`)**.
+- **2-GPU Pipelined NVFP4 Ulysses (`strata_dit_h3_ulysses.py`):**
+  - Critical CUDA stream discovery: `sageattn3_blackwell` launches on CUDA default stream (`stream 0`), so `comp_s` MUST be `torch.cuda.default_stream(d)` while `d2h_s`/`h2d_s` remain non-blocking async streams — guarantees 100% bit-exact determinism (`max_diff = 0.000000` across runs).
+  - Surprising micro-scaling win: `nvfp4_all` (16-element E4M3 micro-block scaling on Q, K, V, O over PCIe) achieved **higher** 2-block parity (`cos = 0.999146`, `rel_l2 = 0.0413`) than scalar-scaled `fp8_all` (`cos = 0.998837`, `rel_l2 = 0.0482`) while cutting PCIe traffic to `7.62 GB/step` (`-28%` vs `nvfp4_qk_fp8_v`, `-44%` vs `fp8_all`).
+  - Per-step 2-GPU profile (`7.35 s/it`, 50 blocks): `qkv=1.46 s`, `attn_pipe + out_wait=4.37 s`, `mlp=1.49 s`.
 - **Spec-Compliant PyAV MP4 (+ Stereo AAC) Export:**
   - Verified H3 `5.17 s` H.264 + `5.17 s` AAC stereo (`strata_h3_H7_sage3.mp4` `7.42 MB`, `strata_h3_H7_spark.mp4` `6.79 MB`) and Wan 2.2 `5.06 s` H.264 (`strata_wan_W8_sage3.mp4`).

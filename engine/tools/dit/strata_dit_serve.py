@@ -262,7 +262,8 @@ class H3ResidentWorker:
 
     def _get_or_encode_cond(self, prompt: str, width: int, height: int, length: int, ref_cond_path: str | None):
         import torch
-        from strata_dit_h3_e2e import PackedLayout, rope_rotation_table, _empty_av_latent
+        from comfy.ldm.minimax.model import PackedLayout, rope_rotation_table
+        from comfy_extras.nodes_minimax_h3 import _empty_av_latent
 
         key_raw = json.dumps({
             "e": "h3", "p": prompt, "w": width, "h": height, "l": length,
