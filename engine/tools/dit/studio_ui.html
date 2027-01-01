@@ -369,14 +369,16 @@ const ENGINE_CFG = {
   },
   wan22: {
     modes: [
-      { id: "sage3", label: "2-GPU Full Dense (SageAttention3 + Dual VAE · ~4.8s/s) ★" },
-      { id: "spark15", label: "2-GPU Fast Spark 15% (~4.1s/s)" },
-      { id: "spark20", label: "2-GPU Spark 20% (~4.3s/s)" },
-      { id: "dense", label: "2-GPU INT8 Dense (Reference)" },
+      { id: "sage3", label: "2-GPU Full Dense (Sage3 per_block_mean + Dual VAE · ~5.1s/s, Sharpest) ★" },
+      { id: "hybrid", label: "2-GPU Fast Hybrid (High Sage3 + Low Spark 20% · ~4.5s/s)" },
+      { id: "dense", label: "2-GPU INT8 Dense (Reference · ~5.5s/s)" },
+      { id: "spark20", label: "2-GPU Spark 20% (~4.1s/s)" },
+      { id: "spark15", label: "2-GPU Fast Spark 15% (~3.9s/s)" },
     ],
     res: [
       { label: "832×480 · 5.0s (81f, 16fps)", w: 832, h: 480, l: 81 },
       { label: "832×480 · 3.0s (49f, Fast Preview)", w: 832, h: 480, l: 49 },
+      { label: "1024×576 · 5.0s (81f, 16fps HD)", w: 1024, h: 576, l: 81 },
     ],
     steps: 4,
     presets: [

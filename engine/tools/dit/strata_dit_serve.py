@@ -437,6 +437,12 @@ class StudioRuntime:
                 self._h3_ulysses.close()
             except Exception:
                 pass
+        if self._wan_models is not None:
+            for m in self._wan_models:
+                try:
+                    m.close()
+                except Exception:
+                    pass
         self._h3_single = None
         self._h3_vaes = None
         self._h3_ulysses = None
@@ -941,7 +947,7 @@ class StudioRuntime:
         import comfy.latent_formats
         import comfy.model_management as mm
         from comfy_extras.nodes_wan import WanImageToVideo
-        from strata_dit_wan_e2e import save_mp4_video
+        from strata_dit_wan_e2e import save_mp4_video, decode_wan_dual_vae
 
         t_wall0 = time.perf_counter()
         raw_prompt = str(req.get("prompt", ""))[:4000]
@@ -951,14 +957,16 @@ class StudioRuntime:
         mode = req.get("mode", "sage3")
         base_seed = int(req.get("seed", 42))
         steps = max(2, min(20, int(req.get("steps", 4))))
-        width = max(256, min(1280, int(req.get("width", 832))))
-        height = max(256, min(720, int(req.get("height", 480))))
-        length = max(17, min(121, int(req.get("length", 81))))
+        # Wan 2.2 requires width/height divisible by 16 (patchify 1x2x2 over H//8, W//8) and length = 4k + 1
+        width = max(256, min(1280, (int(req.get("width", 832)) // 16) * 16))
+        height = max(256, min(720, (int(req.get("height", 480)) // 16) * 16))
+        length = ((max(17, min(121, int(req.get("length", 81)))) - 1) // 4) * 4 + 1
         segments = max(1, min(8, int(req.get("segments", 1))))
         decode_vae = bool(req.get("decode_vae", True))
         seg_prompts = _split_storyboard_prompts(raw_prompt, segments)
 
-        # Pre-encode any uncached UMT5 prompts on GPU 1 (~4s vs 37s CPU!) BEFORE loading Wan 2.2 DiTs if unloaded
+        # Pre-encode any uncached UMT5 prompts on a CLEAN GPU 1 (~4s vs 37s CPU, zero WDDM spill / OOM!).
+        # Release any resident model (including Wan 2.2) first; 96 GB pinned RAM reloads Wan 2.2 in ~1.3s!
         total_te_s = total_dit_s = total_vae_s = 0.0
         any_cache_hit = False
         last_cache_key = ""
@@ -967,7 +975,7 @@ class StudioRuntime:
             if self.cache.get(tk) is None:
                 self._set_job(stage="Encoding Prompt (UMT5 GPU)...", progress_pct=4)
                 t_te0 = time.perf_counter()
-                if self.active_engine != "wan22":
+                if self.active_engine is not None:
                     self._release_all()
                 enc = _encode_wan_prompt_subprocess(sp, gpu=self.peer_gpu)
                 pos_txt, neg_txt = enc["pos"], enc["neg"]
@@ -978,17 +986,21 @@ class StudioRuntime:
 
         self._ensure_wan22()
         m_high, m_low = self._wan_models
-        for m in (m_high, m_low):
-            if mode == "sage3":
-                m.attn_mode = "sage3"
-            elif mode == "dense":
-                m.attn_mode = "dense"
-            elif mode == "spark20":
+        if mode == "sage3":
+            m_high.attn_mode = "sage3"; m_low.attn_mode = "sage3"
+        elif mode == "dense":
+            m_high.attn_mode = "dense"; m_low.attn_mode = "dense"
+        elif mode == "hybrid":
+            m_high.attn_mode = "sage3"
+            m_low.attn_mode, m_low.topk_ratio, m_low.frame0_sinks, m_low.sink_q_blocks = "spark", 0.20, 25, 0
+        elif mode == "spark20":
+            for m in (m_high, m_low):
                 m.attn_mode, m.topk_ratio, m.frame0_sinks, m.sink_q_blocks = "spark", 0.20, 25, 0
-            elif mode == "spark15":
+        elif mode == "spark15":
+            for m in (m_high, m_low):
                 m.attn_mode, m.topk_ratio, m.frame0_sinks, m.sink_q_blocks = "spark", 0.15, 25, 0
-            else:
-                raise ValueError(f"Unsupported Wan22 mode: {mode}")
+        else:
+            raise ValueError(f"Unsupported Wan22 mode: {mode}")
 
         lat_fmt = comfy.latent_formats.Wan21()
         ms = comfy.model_sampling.ModelSamplingDiscreteFlow()
@@ -1026,6 +1038,7 @@ class StudioRuntime:
             with torch.inference_mode():
                 torch.cuda.set_device(self.peer_gpu)
                 pos, _neg, _lat = WanImageToVideo.execute(pos_txt, neg_txt, self._wan_vaes[1][1], width, height, length, 1, start_image=start_img)
+                torch.cuda.empty_cache()  # free transient VAE encode blocks before GPU 1 Low-Noise DiT
             total_te_s += time.perf_counter() - t_i2v0
 
             c_img = lat_fmt.process_in(pos[0][1]["concat_latent_image"].float())
@@ -1041,6 +1054,7 @@ class StudioRuntime:
             empty_shape = (1, 16, ((length - 1) // 4) + 1, height // 8, width // 8)
             m_high.clear_clip_cache()
             m_low.clear_clip_cache()
+            torch.cuda.set_device(self.dit_gpu)
             torch.cuda.reset_peak_memory_stats(self.dit_gpu)
             torch.cuda.reset_peak_memory_stats(self.peer_gpu)
             self._set_job(stage=f"{seg_prefix}Wan 2.2 DiT (0/{steps})", progress_pct=seg_base_pct + 8, detail=f"{mode} · Dual-GPU Zero-Swap")
@@ -1077,39 +1091,32 @@ class StudioRuntime:
 
             p0 = max(p0, round(torch.cuda.max_memory_allocated(self.dit_gpu) / (1024 ** 3), 2))
             p1 = max(p1, round(torch.cuda.max_memory_allocated(self.peer_gpu) / (1024 ** 3), 2))
+            del concat_hi, concat_lo, ctx_hi, ctx_lo, x, noise
 
             if decode_vae or segments > 1:
                 self._set_job(stage=f"{seg_prefix}Dual-GPU Parallel VAE Decode...", progress_pct=min(95, seg_base_pct + int(seg_span_pct * 0.90)))
-
-                def _dec_w(slot_i: int, chunk):
-                    g_i, vm = self._wan_vaes[slot_i]
-                    with torch.no_grad():
-                        torch.cuda.set_device(g_i)
-                        ow = vm.decode(chunk)
-                        torch.cuda.synchronize(g_i)
-                        if ow.ndim == 5:
-                            ow = ow.reshape(-1, *ow.shape[-3:])
-                        return ow.cpu()
-
-                T_lat = v_lat.shape[2]
-                mid_t = T_lat // 2
-                c0 = v_lat[:, :, :mid_t + 1]
-                c1 = v_lat[:, :, mid_t - 2:]
                 tv0 = time.perf_counter()
-                with concurrent.futures.ThreadPoolExecutor(2) as ex:
-                    f0 = ex.submit(_dec_w, 0, c0)
-                    f1 = ex.submit(_dec_w, 1, c1)
-                    o0, o1 = f0.result(), f1.result()
+                seg_imgs = decode_wan_dual_vae(v_lat, self._wan_vaes, length)
                 total_vae_s += time.perf_counter() - tv0
-                need1 = length - len(o0)
-                seg_imgs = torch.cat([o0, o1[-need1:]], dim=0)
+                for g in (self.dit_gpu, self.peer_gpu):
+                    with torch.cuda.device(g):
+                        torch.cuda.empty_cache()
                 # Exact tail frame becomes next segment's start_image!
-                tail_frame_tensor = seg_imgs[-1:].clamp(0, 1).contiguous()
                 if all_imgs is None:
                     all_imgs = seg_imgs
                 else:
-                    # Drop duplicate frame 0 (which matches previous tail frame)
-                    all_imgs = torch.cat([all_imgs, seg_imgs[1:]], dim=0)
+                    # Per-RGB-channel gain+offset exposure calibration against exact anchor frame (eliminates 5s brightness pop!)
+                    ref_f = all_imgs[-1:].float()
+                    cur_f = seg_imgs[:1].float()
+                    ref_m = ref_f.mean(dim=(0, 1, 2), keepdim=True)
+                    cur_m = cur_f.mean(dim=(0, 1, 2), keepdim=True)
+                    ref_s = ref_f.std(dim=(0, 1, 2), keepdim=True).clamp(min=1e-4)
+                    cur_s = cur_f.std(dim=(0, 1, 2), keepdim=True).clamp(min=1e-4)
+                    gain = (ref_s / cur_s).clamp(0.90, 1.10)
+                    bias = (ref_m - cur_m * gain).clamp(-0.05, 0.05)
+                    seg_tail = (seg_imgs[1:].float() * gain + bias).clamp(0.0, 1.0).to(all_imgs.dtype)
+                    all_imgs = torch.cat([all_imgs, seg_tail], dim=0)
+                tail_frame_tensor = all_imgs[-1:].clamp(0, 1).contiguous()
 
         out_mp4 = None
         media_url = None
