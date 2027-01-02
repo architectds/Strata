@@ -515,24 +515,26 @@ class StudioRuntime:
         )
         self.active_engine = "h3_ulysses"
 
-    def _ensure_s2v(self, use_distill_lora: bool = False, attn_mode: str = "sage3"):
+    def _ensure_s2v(self, use_distill_lora: bool = True, attn_mode: str = "sage3", parallel_cfg: bool = False):
         import torch
         import nodes
-        from strata_dit_s2v_e2e import DualGpuPipelineWanS2V, WAN_VAE_NAME
+        from strata_dit_s2v_e2e import DualGpuCfgWanS2V, SDIT_S2V_DEFAULT, WAN_VAE_NAME
 
         if (
             self.active_engine == "s2v"
             and self._s2v is not None
-            and self._s2v.use_distill_lora == bool(use_distill_lora)
+            and self._s2v.parallel_cfg == bool(parallel_cfg)
         ):
-            self._s2v.attn_mode = attn_mode
+            self._s2v.configure(use_distill_lora=use_distill_lora, attn_mode=attn_mode)
             return
         self._release_all()
-        tag = "8-step Distill LoRA" if use_distill_lora else "Official 20-step Base"
-        self._set_job(stage=f"Loading Wan2.2-S2V-14B 2-GPU Pipeline ({tag})...", progress_pct=12)
-        self._s2v = DualGpuPipelineWanS2V(
+        tag = "2-GPU Parallel CFG NVFP4" if parallel_cfg else "Blackwell NVFP4 .sdit"
+        self._set_job(stage=f"Loading Wan2.2-S2V-14B ({tag})...", progress_pct=12)
+        self._s2v = DualGpuCfgWanS2V(
+            sdit_path=SDIT_S2V_DEFAULT,
             gpu0=self.dit_gpu, gpu1=self.peer_gpu,
             use_distill_lora=use_distill_lora, attn_mode=attn_mode,
+            parallel_cfg=parallel_cfg,
         )
         vaes = []
         for g_idx in (self.dit_gpu, self.peer_gpu):
@@ -1012,7 +1014,9 @@ class StudioRuntime:
             n_windows = max(1, min(14, math.ceil((aud_dur_s * 16.0) / float(win_audio_frames))))
         seg_prompts = _split_storyboard_prompts(raw_prompt, n_windows)
 
-        # 2. Pre-encode any uncached UMT5 prompts on CLEAN GPU 1 (releases GPU 1 first to avoid WDDM OOM!)
+        # 2. Pre-encode any uncached UMT5 prompts on CLEAN GPU 1!
+        # Note: in single-GPU NVFP4 mode (`fast_4`), GPU 1 ONLY holds the tiny 0.24 GiB VAE -> UMT5 fits on GPU 1 WITHOUT unloading GPU 0!
+        # Only release if GPU 1 holds a heavy model (e.g. parallel_cfg S2V or H3 Ulysses).
         total_te_s = total_dit_s = total_vae_s = 0.0
         any_cache_hit = False
         last_cache_key = ""
@@ -1021,7 +1025,7 @@ class StudioRuntime:
             if self.cache.get(tk) is None:
                 self._set_job(stage="Encoding Prompt (UMT5 GPU)...", progress_pct=4)
                 t_te0 = time.perf_counter()
-                if self.active_engine is not None:
+                if self.active_engine == "h3_ulysses" or (self.active_engine == "s2v" and self._s2v is not None and self._s2v.parallel_cfg):
                     self._release_all()
                 enc = _encode_wan_prompt_subprocess(sp, negative_prompt=neg_prompt, gpu=self.peer_gpu)
                 total_te_s += time.perf_counter() - t_te0
@@ -1029,22 +1033,32 @@ class StudioRuntime:
             else:
                 any_cache_hit = True
 
-        # 3. Load 2-GPU Pipeline-Parallel Wan2.2-S2V-14B + Dual-GPU Wan 2.1 VAEs
-        self._ensure_s2v(use_distill_lora=use_distill, attn_mode=attn_mode)
-        s2v = self._s2v
-        vae_gpu1 = self._s2v_vaes[1][1]
-
-        # 4. Encode ENTIRE uploaded audio once with wav2vec2_large_english_fp16 on GPU 1 (~0.1-0.4s)
+        # 3. Encode ENTIRE uploaded audio once with wav2vec2_large_english_fp16 (~0.7s) BEFORE loading 2-GPU parallel CFG!
+        use_parallel_cfg = (cfg > 1.01)
         t_aud0 = time.perf_counter()
-        self._set_job(stage=f"Encoding Audio ({aud_dur_s:.1f}s via wav2vec2)...", progress_pct=15)
+        self._set_job(stage=f"Encoding Audio ({aud_dur_s:.1f}s via wav2vec2)...", progress_pct=10)
         aud_16k = load_audio_file(audio_path, target_sr=16000)
+        if use_parallel_cfg and not (self.active_engine == "s2v" and self._s2v is not None and self._s2v.parallel_cfg):
+            self._release_all()
         with torch.inference_mode():
-            torch.cuda.set_device(self.peer_gpu)
+            free_b, _ = torch.cuda.mem_get_info(self.peer_gpu)
             ae_model = AudioEncoderLoader.execute(S2V_AUDIO_ENC_NAME)[0]
+            if free_b < 2.5 * (1024 ** 3):
+                # Both GPUs already hold parallel CFG S2V -> run tiny wav2vec2 cleanly on CPU (~1.5s, 0 OOM!)
+                ae_model.load_device = torch.device("cpu")
+                ae_model.offload_device = torch.device("cpu")
+                ae_model.model.to("cpu")
+            else:
+                torch.cuda.set_device(self.peer_gpu)
             aud_enc_out = AudioEncoderEncode.execute(ae_model, aud_16k)[0]
             del ae_model, aud_16k
             torch.cuda.empty_cache()
         total_te_s += time.perf_counter() - t_aud0
+
+        # 4. Load Blackwell NVFP4 Wan2.2-S2V-14B (1-GPU for fast_4, 2-GPU Parallel CFG for quality_20!)
+        self._ensure_s2v(use_distill_lora=use_distill, attn_mode=attn_mode, parallel_cfg=use_parallel_cfg)
+        s2v = self._s2v
+        vae_gpu1 = self._s2v_vaes[1][1]
 
         # 5. Prepare Reference Image tensor [1, H, W, 3] with EXIF orientation fix & aspect-ratio-preserving center crop
         from PIL import ImageOps
@@ -1109,10 +1123,11 @@ class StudioRuntime:
             ref_motion = lat_fmt.process_in(rm_raw.float()) if rm_raw is not None else None
 
             empty_shape = tuple(out_lat["samples"].shape)
+            s2v.clear_clip_cache()
             torch.cuda.set_device(self.dit_gpu)
             torch.cuda.reset_peak_memory_stats(self.dit_gpu)
             torch.cuda.reset_peak_memory_stats(self.peer_gpu)
-            self._set_job(stage=f"{seg_prefix}S2V uni_pc (0/{steps})", progress_pct=seg_base_pct, detail=f"{mode} · shift=8 · cfg={cfg} · {width}×{height}")
+            self._set_job(stage=f"{seg_prefix}S2V NVFP4 uni_pc (0/{steps})", progress_pct=seg_base_pct, detail=f"{mode} · shift=8 · cfg={cfg} · {width}×{height}")
 
             with torch.inference_mode():
                 noise = comfy.sample.prepare_noise(torch.zeros(empty_shape), seg_seed)
@@ -1125,22 +1140,11 @@ class StudioRuntime:
                     t_s0 = time.perf_counter()
                     sv = float(sigma_tensor.flatten()[0])
                     t_val = sv * 1000.0
-                    v_pos = s2v.forward_step(
-                        x_cur, t_val, ctx_pos,
-                        audio_embed=ae_pos, reference_latent=ref_lat,
-                        control_video=ctrl_vid, reference_motion=ref_motion,
+                    v_pred = s2v.forward_cfg(
+                        x_cur, t_val, ctx_pos, ctx_neg, cfg,
+                        ae_pos=ae_pos, ae_neg=ae_neg, ref_lat=ref_lat,
+                        ctrl_vid=ctrl_vid, ref_motion=ref_motion,
                     )
-                    if cfg > 1.01:
-                        v_neg = s2v.forward_step(
-                            x_cur, t_val, ctx_neg,
-                            audio_embed=ae_neg, reference_latent=ref_lat,
-                            control_video=ctrl_vid, reference_motion=ref_motion,
-                        )
-                        v_pred = v_neg + cfg * (v_pos - v_neg)
-                        del v_neg
-                    else:
-                        v_pred = v_pos
-                    del v_pos
                     # CONST flow denoised = x - sigma * v_pred (matches ComfyUI ModelSamplingDiscreteFlow!)
                     denoised = x_cur - sv * v_pred
                     del v_pred
@@ -1151,9 +1155,9 @@ class StudioRuntime:
                     done = step_idx[0]
                     rem_steps = max(0, steps - done) + (n_windows - win_i - 1) * steps
                     self._set_job(
-                        stage=f"{seg_prefix}S2V Step {done}/{steps} ({dt:.2f} s/it)",
+                        stage=f"{seg_prefix}S2V NVFP4 Step {done}/{steps} ({dt:.2f} s/it)",
                         progress_pct=min(92, seg_base_pct + int(seg_span_pct * done / max(1, steps))),
-                        detail=f"2-GPU FP8 uni_pc · ETA ~{dt * rem_steps + 5.0:.0f}s",
+                        detail=f"Blackwell NVFP4 uni_pc · ETA ~{dt * rem_steps + 5.0:.0f}s",
                     )
                     return denoised
 
@@ -1166,7 +1170,9 @@ class StudioRuntime:
 
             p0 = max(p0, round(torch.cuda.max_memory_allocated(self.dit_gpu) / (1024 ** 3), 2))
             p1 = max(p1, round(torch.cuda.max_memory_allocated(self.peer_gpu) / (1024 ** 3), 2))
+            s2v.clear_clip_cache()
             del x0, x_out, noise, sigmas_dev, ctx_pos, ctx_neg, ae_pos, ae_neg, ref_lat, ctrl_vid, ref_motion
+            gc.collect()
             for g in (self.dit_gpu, self.peer_gpu):
                 with torch.cuda.device(g):
                     torch.cuda.empty_cache()

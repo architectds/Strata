@@ -402,9 +402,183 @@ def pack_wan22_nvfp4(base_path: Path, out_path: Path):
     print(f"[done] wrote {out_path} ({total_bytes/1e9:.2f} GB, {num_blocks} blk x {b0_mb:.1f} MB) in {dt:.1f}s", flush=True)
 
 
+def pack_wan22_s2v_nvfp4(base_path: Path, lora_path: Path | None, out_path: Path, device: str = "cuda:0"):
+    """Pack Wan2.2-S2V-14B FP8 safetensors (+ optional 4-step Distill LoRA as exact BF16 residual)
+    into a single-GPU Blackwell NVFP4 .sdit v1 (~9.6 GB total: 7.55 GB NVFP4 blocks + 1.25 GB untouched FP8
+    audio_injector + 0.61 GB BF16 LoRA residual + 0.25 GB BF16 audio/motion/time/text/head encoders).
+    """
+    t0 = time.perf_counter()
+    print(f"[pack_sdit] Wan2.2-S2V FP8 -> NVFP4: {base_path.name}", flush=True)
+    if lora_path:
+        print(f"[pack_sdit] Distill LoRA residual:   {lora_path.name}", flush=True)
+
+    lora_f = safe_open(str(lora_path), framework="pt", device="cpu") if lora_path else None
+    lora_keys = set(lora_f.keys()) if lora_f else set()
+
+    def find_lora(prefix: str):
+        if lora_f is None:
+            return None
+        for pfx in (f"diffusion_model.{prefix}", prefix):
+            for ka_s, kb_s in (("lora_down.weight", "lora_up.weight"), ("lora_A.weight", "lora_B.weight")):
+                ka, kb = f"{pfx}.{ka_s}", f"{pfx}.{kb_s}"
+                if ka in lora_keys and kb in lora_keys:
+                    la = lora_f.get_tensor(ka)
+                    lb = lora_f.get_tensor(kb)
+                    k_alpha = f"{pfx}.alpha"
+                    alpha = float(lora_f.get_tensor(k_alpha).item()) / float(la.shape[0]) if k_alpha in lora_keys else 1.0
+                    return la, lb, alpha
+        return None
+
+    with safe_open(str(base_path), framework="pt", device="cpu") as f_base:
+        all_keys = list(f_base.keys())
+        block_indices = sorted({
+            int(k.split(".")[1])
+            for k in all_keys
+            if k.startswith("blocks.") and k.split(".")[1].isdigit()
+        })
+        num_blocks = len(block_indices)
+        assert block_indices == list(range(num_blocks)), f"Non-contiguous blocks: {block_indices}"
+
+        slabs_order = ["global"] + [f"block.{i}" for i in range(num_blocks)]
+        slabs_tensors: dict[str, list[tuple[str, str, list[int], bytes]]] = {s: [] for s in slabs_order}
+
+        # 1) Global slab:
+        #    - Keep `audio_injector.*` FP8 weights + scale_weight untouched (100% original lip-sync precision!)
+        #    - Dequantize small non-block FP8 linears (time/text/head/casual_audio_encoder) to clean BF16
+        global_keys = sorted(k for k in all_keys if not k.startswith("blocks.") and k != "scaled_fp8")
+        g_set = set(global_keys)
+        g_handled = set()
+        for k in global_keys:
+            if k in g_handled:
+                continue
+            if k.endswith(".weight") and (k[:-7] + ".scale_weight") in g_set and not k.startswith("audio_injector."):
+                pfx = k[:-7]
+                g_handled.update((k, pfx + ".scale_weight", pfx + ".scale_input"))
+                w_fp8 = f_base.get_tensor(k).to(device=device, dtype=torch.float32)
+                sw = f_base.get_tensor(pfx + ".scale_weight").to(device=device, dtype=torch.float32)
+                w_bf16 = (w_fp8 * sw).to(torch.bfloat16).cpu()
+                del w_fp8, sw
+                slabs_tensors["global"].append((k, "BF16", list(w_bf16.shape), tensor_to_bytes(w_bf16)))
+            elif k.endswith((".scale_input", ".scale_weight")) and not k.startswith("audio_injector."):
+                g_handled.add(k)
+                continue
+            else:
+                t = f_base.get_tensor(k)
+                slabs_tensors["global"].append((k, DTYPE_MAP[t.dtype], list(t.shape), tensor_to_bytes(t)))
+
+        # 2) Per-block slabs: quantize all 10 heavy FP8 linears -> Blackwell NVFP4 + attach BF16 LoRA residual
+        nvfp4_count = 0
+        lora_count = 0
+        for bi in range(num_blocks):
+            bpfx = f"blocks.{bi}."
+            bkeys = sorted(k for k in all_keys if k.startswith(bpfx))
+            bset = set(bkeys)
+            fp8_prefixes = sorted({k[:-len(".scale_weight")] for k in bkeys if k.endswith(".scale_weight")})
+            handled = set()
+            for lpfx in fp8_prefixes:
+                kw, ksw, ksi = f"{lpfx}.weight", f"{lpfx}.scale_weight", f"{lpfx}.scale_input"
+                handled.update((kw, ksw, ksi))
+                w_fp8 = f_base.get_tensor(kw).to(device=device, dtype=torch.float32)
+                sw = f_base.get_tensor(ksw).to(device=device, dtype=torch.float32)
+                w_bf16 = (w_fp8 * sw).to(torch.bfloat16)
+                del w_fp8, sw
+                s2 = (w_bf16.abs().amax() / (448.0 * 6.0)).to(torch.float32)
+                if float(s2) == 0.0:
+                    s2 = torch.tensor(1.0, device=device, dtype=torch.float32)
+                q, bs = ck.quantize_nvfp4(w_bf16, s2, pad_16x=True)
+                del w_bf16
+                q_c, bs_c, s2_c = q.cpu(), bs.cpu(), s2.cpu()
+                del q, bs, s2
+                slabs_tensors[f"block.{bi}"].append((kw, DTYPE_MAP[q_c.dtype], list(q_c.shape), tensor_to_bytes(q_c)))
+                slabs_tensors[f"block.{bi}"].append((f"{lpfx}.weight_scale", DTYPE_MAP[bs_c.dtype], list(bs_c.shape), tensor_to_bytes(bs_c)))
+                slabs_tensors[f"block.{bi}"].append((f"{lpfx}.weight_scale_2", DTYPE_MAP[s2_c.dtype], list(s2_c.shape), tensor_to_bytes(s2_c)))
+                nvfp4_count += 1
+
+                lp = find_lora(lpfx)
+                if lp is not None:
+                    la, lb, alpha = lp
+                    la_bf = (la.float() * alpha).to(torch.bfloat16).contiguous()
+                    lb_bf = lb.to(torch.bfloat16).contiguous()
+                    slabs_tensors[f"block.{bi}"].append((f"{lpfx}.lora_A", "BF16", list(la_bf.shape), tensor_to_bytes(la_bf)))
+                    slabs_tensors[f"block.{bi}"].append((f"{lpfx}.lora_B", "BF16", list(lb_bf.shape), tensor_to_bytes(lb_bf)))
+                    lora_count += 1
+
+            for k in bkeys:
+                if k in handled:
+                    continue
+                t = f_base.get_tensor(k)
+                slabs_tensors[f"block.{bi}"].append((k, DTYPE_MAP[t.dtype], list(t.shape), tensor_to_bytes(t)))
+
+            if (bi + 1) % 10 == 0 or bi == num_blocks - 1:
+                print(f"  packed S2V blocks 0..{bi} (nvfp4={nvfp4_count}, lora={lora_count}, {time.perf_counter()-t0:.1f}s)", flush=True)
+
+        pe_shape = list(f_base.get_tensor("patch_embedding.weight").shape)
+        dim = pe_shape[0]
+        in_dim = pe_shape[1]
+        ffn_dim = int(f_base.get_tensor("blocks.0.ffn.0.bias").shape[0])
+
+    slab_manifest = {}
+    cursor = 0
+    for sname in slabs_order:
+        slab_start = align_up(cursor)
+        t_cur = 0
+        t_entries = []
+        for tname, dt, shape, raw in slabs_tensors[sname]:
+            t_off = align_up(t_cur)
+            t_entries.append({
+                "name": tname, "dtype": dt, "shape": shape,
+                "offset_in_slab": t_off, "nbytes": len(raw),
+            })
+            t_cur = t_off + len(raw)
+        slab_size = align_up(t_cur)
+        slab_manifest[sname] = {"offset": slab_start, "size": slab_size, "tensors": t_entries}
+        cursor = slab_start + slab_size
+
+    manifest = {
+        "format": "sdit", "version": SDIT_VERSION, "arch": "wan22_s2v",
+        "num_blocks": num_blocks, "hidden_dim": dim, "in_dim": in_dim,
+        "attn_heads": dim // 128, "head_dim": 128, "ffn_dim": ffn_dim,
+        "lora_baked": False, "lora_source": lora_path.name if lora_path else None,
+        "nvfp4_layers": nvfp4_count, "residual_lora_layers": lora_count,
+        "base_source": base_path.name, "slabs": slab_manifest,
+    }
+    meta_bytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+    meta_offset = 64
+    data_offset = align_up(meta_offset + len(meta_bytes))
+    total_bytes = data_offset + cursor
+
+    header = struct.pack(
+        "<8sIIIIQQQQQ",
+        SDIT_MAGIC, SDIT_VERSION, ARCH_IDS["wan22_s2v"], num_blocks, 1 if lora_path else 0,
+        meta_offset, len(meta_bytes), data_offset, total_bytes, 0,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(".sdit.tmp")
+    with open(tmp_path, "wb") as f:
+        f.write(header)
+        f.write(meta_bytes)
+        f.write(b"\x00" * (data_offset - (meta_offset + len(meta_bytes))))
+        for sname in slabs_order:
+            sm = slab_manifest[sname]
+            cur_pos = f.tell() - data_offset
+            if sm["offset"] > cur_pos:
+                f.write(b"\x00" * (sm["offset"] - cur_pos))
+            slab_buf = bytearray(sm["size"])
+            for entry, (_, _, _, raw) in zip(sm["tensors"], slabs_tensors[sname]):
+                off = entry["offset_in_slab"]
+                slab_buf[off:off + len(raw)] = raw
+            f.write(slab_buf)
+        assert f.tell() == total_bytes
+    tmp_path.replace(out_path)
+    dt = time.perf_counter() - t0
+    b0_mb = slab_manifest["block.0"]["size"] / 1e6
+    g_mb = slab_manifest["global"]["size"] / 1e6
+    print(f"[done] wrote {out_path} ({total_bytes/1e9:.2f} GB, global={g_mb:.1f} MB, {num_blocks} blk x {b0_mb:.1f} MB) in {dt:.1f}s")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--arch", choices=["h3_fl2va", "wan22_i2v"], default="h3_fl2va")
+    ap.add_argument("--arch", choices=["h3_fl2va", "wan22_i2v", "wan22_s2v"], default="h3_fl2va")
     ap.add_argument("--base", required=True)
     ap.add_argument("--lora", default=None)
     ap.add_argument("--lora-mode", choices=["residual", "bake", "none"], default="residual")
@@ -413,6 +587,8 @@ def main():
     args = ap.parse_args()
     if args.arch == "wan22_i2v":
         pack_wan22_nvfp4(Path(args.base), Path(args.out))
+    elif args.arch == "wan22_s2v":
+        pack_wan22_s2v_nvfp4(Path(args.base), Path(args.lora) if args.lora else None, Path(args.out), args.device)
     else:
         pack_h3_nvfp4(Path(args.base), Path(args.lora) if args.lora else None, Path(args.out), args.device, args.lora_mode)
 

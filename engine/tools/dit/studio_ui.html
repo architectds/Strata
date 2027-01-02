@@ -242,7 +242,7 @@
       </button>
       <button class="tab" id="tabS2V" onclick="selectEngine('s2v')">
         <strong>Wan2.2-S2V-14B · Audio Lip-Sync</strong>
-        <span>16fps · 2-GPU FP8 · 5–60s Audio</span>
+        <span>16fps · NVFP4 .sdit · 5–60s Audio</span>
       </button>
     </div>
 
@@ -384,10 +384,10 @@ const ENGINE_CFG = {
   },
   s2v: {
     modes: [
-      { id: "fast_4", label: "2-GPU Official 4-Step LoRA (uni_pc · shift=8 · ~56s/5s) ★", steps: 4, cfg: 1.0 },
-      { id: "quality_20", label: "2-GPU Official 20-Step Base (CFG 6.0 · uni_pc · Max Quality)", steps: 20, cfg: 6.0 },
-      { id: "fast_int8", label: "2-GPU Official 4-Step LoRA (INT8 Dense Reference)", steps: 4, cfg: 1.0 },
-      { id: "quality_int8", label: "2-GPU Official 20-Step Base (CFG 6.0 · INT8 Dense)", steps: 20, cfg: 6.0 },
+      { id: "fast_4", label: "Blackwell NVFP4 4-Step LoRA (uni_pc · shift=8 · ~30s/5s) ★", steps: 4, cfg: 1.0 },
+      { id: "quality_20", label: "2-GPU Parallel CFG 20-Step NVFP4 (CFG 6.0 · Max Quality)", steps: 20, cfg: 6.0 },
+      { id: "fast_int8", label: "Blackwell NVFP4 4-Step LoRA (INT8 Dense Reference)", steps: 4, cfg: 1.0 },
+      { id: "quality_int8", label: "2-GPU Parallel CFG 20-Step NVFP4 (INT8 Dense)", steps: 20, cfg: 6.0 },
     ],
     res: [
       { label: "832×480 · 5.0s/win (77f->80f, 16fps Recommended)", w: 832, h: 480, l: 77 },
