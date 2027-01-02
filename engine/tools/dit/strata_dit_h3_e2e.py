@@ -33,7 +33,7 @@ from pathlib import Path
 
 COMFY_ROOT = Path(r"D:\ai\ComfyUI\ComfyUI")
 BENCH_ROOT = Path(r"D:\ai\video\benchmarks")
-SDIT_DEFAULT = Path(r"D:\ai\video\sdit\h3_fl2va_turbo4_nvfp4.sdit")
+SDIT_DEFAULT = Path(r"D:\ai\video\sdit\h3_fl2va_turbo8_v11_768p_nvfp4.sdit")
 
 SDIT_MAGIC = b"SDIT0001"
 
@@ -49,8 +49,13 @@ _SDIT_HOST_LOCK = None
 
 
 def _get_sdit_host_cache(sdit_path: Path) -> dict:
-    """Load `.sdit` manifest + global slab + 50 pinned-RAM block slabs ONCE per process (96 GB RAM).
-    Subsequent GPU reloads transfer directly over PCIe DMA (~2.2s dual-GPU parallel vs 8.5s disk mmap!).
+    """Load `.sdit` manifest + global slab + 50 pinned-RAM base slabs + 50 separate pinned-RAM LoRA slabs
+    ONCE per process (96 GB RAM).
+
+    Keeping per-block BF16 LoRA (`~37.4 MB/block` for official v1.1_768p) in separate pinned host buffers
+    lets GPUs hold ONLY the `10.75 GiB` NVFP4 base + a `75 MB` 2-slot ping-pong LoRA buffer (`-1.80 GiB` VRAM
+    saved on BOTH 1-GPU and 2-GPU Ulysses!), with `~5.7 ms` async H2D prefetch completely hidden behind
+    `170-274 ms` block compute (bit-exact BF16 LoRA, 0% quality loss, ~0s speed overhead!).
     """
     global _SDIT_HOST_LOCK
     import threading
@@ -73,18 +78,57 @@ def _get_sdit_host_cache(sdit_path: Path) -> dict:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", UserWarning)
                     g_buf = torch.frombuffer(mm_buf, dtype=torch.uint8, count=gm["size"], offset=data_off + gm["offset"]).clone()
+
+                def _pack_subset(src_bytes, subset_entries: list[dict]):
+                    if not subset_entries:
+                        return None, []
+                    cur = 0
+                    repacked = []
+                    for e in subset_entries:
+                        off = (cur + 255) & ~255
+                        repacked.append({
+                            "name": e["name"], "dtype": e["dtype"], "shape": e["shape"],
+                            "offset_in_slab": off, "nbytes": e["nbytes"],
+                        })
+                        cur = off + e["nbytes"]
+                    total_sz = (cur + 255) & ~255
+                    pin = torch.empty(total_sz, dtype=torch.uint8, pin_memory=True)
+                    for e_orig, e_new in zip(subset_entries, repacked):
+                        so, nb = e_orig["offset_in_slab"], e_orig["nbytes"]
+                        do = e_new["offset_in_slab"]
+                        pin[do:do + nb].copy_(src_bytes[so:so + nb])
+                    return pin, repacked
+
                 block_pinned = []
+                lora_pinned = []
+                max_lora_bytes = 0
                 for bi in range(num_blocks):
                     bm = slabs[f"block.{bi}"]
-                    pin = torch.empty(bm["size"], dtype=torch.uint8, pin_memory=True)
                     with warnings.catch_warnings():
                         warnings.simplefilter("ignore", UserWarning)
                         src = torch.frombuffer(mm_buf, dtype=torch.uint8, count=bm["size"], offset=data_off + bm["offset"])
-                    pin.copy_(src)
-                    block_pinned.append((pin, bm["tensors"]))
+                    base_ents = [e for e in bm["tensors"] if not (e["name"].endswith(".lora_A") or e["name"].endswith(".lora_B"))]
+                    lora_ents = [e for e in bm["tensors"] if (e["name"].endswith(".lora_A") or e["name"].endswith(".lora_B"))]
+                    if not lora_ents:
+                        # Fast path: no LoRA in slab, copy whole block directly
+                        b_pin = torch.empty(bm["size"], dtype=torch.uint8, pin_memory=True)
+                        b_pin.copy_(src)
+                        block_pinned.append((b_pin, bm["tensors"]))
+                        lora_pinned.append((None, []))
+                    else:
+                        b_pin, b_re = _pack_subset(src, base_ents)
+                        l_pin, l_re = _pack_subset(src, lora_ents)
+                        block_pinned.append((b_pin, b_re))
+                        lora_pinned.append((l_pin, l_re))
+                        max_lora_bytes = max(max_lora_bytes, l_pin.nbytes)
             finally:
                 mm_buf.close()
-        entry = {"manifest": manifest, "num_blocks": num_blocks, "global_buf": g_buf, "global_entries": gm["tensors"], "block_pinned": block_pinned}
+        entry = {
+            "manifest": manifest, "num_blocks": num_blocks,
+            "global_buf": g_buf, "global_entries": gm["tensors"],
+            "block_pinned": block_pinned, "lora_pinned": lora_pinned,
+            "max_lora_bytes": max_lora_bytes,
+        }
         _SDIT_HOST_CACHE[key] = entry
         return entry
 
@@ -120,7 +164,7 @@ def _write_mp4_av_once(arr, out_path: Path, fps_int: int, codec: str, audio=None
     import numpy as np
     import av
 
-    container = av.open(str(out_path), mode="w")
+    container = av.open(str(out_path), mode="w", options={"movflags": "faststart"})
     try:
         # IMPORTANT: All add_stream() calls MUST happen before the first container.mux() (MP4 header freeze)!
         vstream = container.add_stream(codec, rate=fps_int)
@@ -259,7 +303,7 @@ class StrataH3Engine:
         self.g["final_adaln_w"] = self.g["final_layer.adaln_proj.linear.weight"].float()
         self.g["final_adaln_b"] = self.g["final_layer.adaln_proj.linear.bias"].float()
 
-        # Fast async DMA from cached pinned host slabs -> contiguous GPU DenseArena slabs (~2.2s dual-GPU!)
+        # Fast async DMA of base NVFP4 slabs only (10.75 GiB, NO 1.87 GiB LoRA residency!)
         self.blocks: list[dict[str, torch.Tensor]] = []
         self._block_slabs: list[SditSlab] = []
         for bi, (pin_buf, b_entries) in enumerate(hc["block_pinned"]):
@@ -271,10 +315,84 @@ class StrataH3Engine:
             b["norm2_f32"] = b["norm2.weight"].float()
             self.blocks.append(b)
 
+        # Ping-Pong double-buffered GPU LoRA slots (2 x ~37.4 MB = 75 MB VRAM instead of 1.87 GiB!)
+        self._lora_pinned = hc["lora_pinned"]
+        self._max_lora_bytes = int(hc["max_lora_bytes"])
+        self._lora_slots = (
+            [torch.empty(self._max_lora_bytes, dtype=torch.uint8, device=self.device) for _ in range(2)]
+            if self._max_lora_bytes > 0 else []
+        )
+        self._lora_ready = [torch.cuda.Event(), torch.cuda.Event()]
+        self._lora_done = [torch.cuda.Event(), torch.cuda.Event()]
+        self._lora_slot_bi = [-1, -1]
+        self._lora_slot_used = [False, False]
+        self._str_to_dt = {
+            "F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16,
+            "U8": torch.uint8, "I8": torch.int8, "F8_E4M3": torch.float8_e4m3fn,
+        }
+
         torch.cuda.synchronize(self.device)
         self.load_s = time.perf_counter() - t0
         self.static_scales: dict[tuple[int, str], torch.Tensor] = {}
         self.sol_pooled: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def reset_lora_pipeline(self):
+        self._lora_slot_bi = [-1, -1]
+        self._lora_slot_used = [False, False]
+
+    def prefetch_lora(self, bi: int):
+        """Async H2D DMA of block `bi`'s BF16 LoRA (~37.4 MB, ~5.7 ms) into ping-pong slot `bi & 1`."""
+        import torch
+        if not self.use_lora or not self._lora_slots or bi < 0 or bi >= self.num_blocks:
+            return
+        l_pin, _ = self._lora_pinned[bi]
+        if l_pin is None:
+            return
+        slot = bi & 1
+        if self._lora_slot_bi[slot] == bi:
+            return
+        if self._lora_slot_used[slot]:
+            self.lora_stream.wait_event(self._lora_done[slot])
+        with torch.cuda.stream(self.lora_stream):
+            self._lora_slots[slot][:l_pin.nbytes].copy_(l_pin, non_blocking=True)
+            self._lora_ready[slot].record(self.lora_stream)
+        self._lora_slot_bi[slot] = bi
+        self._lora_slot_used[slot] = True
+
+    def get_block_lora(self, bi: int, compute_stream=None) -> dict | None:
+        """Wait for block `bi`'s async LoRA DMA and return zero-copy BF16 tensor views."""
+        import torch
+        if not self.use_lora or not self._lora_slots:
+            return None
+        l_pin, l_ents = self._lora_pinned[bi]
+        if l_pin is None or not l_ents:
+            return None
+        slot = bi & 1
+        if self._lora_slot_bi[slot] != bi:
+            self.prefetch_lora(bi)
+        cs = compute_stream if compute_stream is not None else torch.cuda.current_stream(self.device)
+        cs.wait_event(self._lora_ready[slot])
+        buf = self._lora_slots[slot]
+        pfx = f"blocks.{bi}."
+        views = {}
+        for e in l_ents:
+            off, nb = e["offset_in_slab"], e["nbytes"]
+            dt = self._str_to_dt[e["dtype"]]
+            sh = tuple(e["shape"])
+            k = e["name"][len(pfx):] if e["name"].startswith(pfx) else e["name"]
+            v = buf[off:off + nb].view(dt)
+            views[k] = v.reshape(sh) if sh else v.reshape(())
+        return views
+
+    def release_block_lora(self, bi: int, compute_stream=None):
+        import torch
+        if not self.use_lora or not self._lora_slots:
+            return
+        l_pin, _ = self._lora_pinned[bi]
+        if l_pin is None:
+            return
+        cs = compute_stream if compute_stream is not None else torch.cuda.current_stream(self.device)
+        self._lora_done[bi & 1].record(cs)
 
     def reset_sampling_state(self):
         self.static_scales.clear()
@@ -291,10 +409,16 @@ class StrataH3Engine:
             return x.to(self.device)
         rw = {k: v.to(dev) for k, v in self.refiner_w.items()}
         x = F.linear(x, rw["condition_proj.weight"], rw["condition_proj.bias"])
+        def _ref_lin(inp, key_pfx: str):
+            out = F.linear(inp, rw[key_pfx + ".weight"])
+            if self.use_lora and (key_pfx + ".lora_A") in rw:
+                out = out + torch.mm(torch.mm(inp, rw[key_pfx + ".lora_A"].t()), rw[key_pfx + ".lora_B"].t())
+            return out
+
         for bi in range(2):
             p = f"token_refiner.blocks.{bi}."
             h = F.rms_norm(x, (self.hidden,), rw[p + "norm1.weight"], self.eps)
-            qkv = F.linear(h, rw[p + "attn.qkv_proj.weight"])
+            qkv = _ref_lin(h, p + "attn.qkv_proj")
             s = h.shape[0]
             q, k, v = qkv.split(self.inner, dim=-1)
             q = F.rms_norm(q.view(s, self.heads, self.head_dim), (self.head_dim,), rw[p + "attn.q_norm.weight"], self.eps)
@@ -305,18 +429,18 @@ class StrataH3Engine:
                 k.transpose(0, 1).unsqueeze(0),
                 v.transpose(0, 1).unsqueeze(0),
             )[0].transpose(0, 1).contiguous().view(s, self.inner)
-            x = F.linear(ao, rw[p + "attn.out_proj.weight"]).add_(x)
+            x = _ref_lin(ao, p + "attn.out_proj").add_(x)
             h = F.rms_norm(x, (self.hidden,), rw[p + "norm2.weight"], self.eps)
-            fc1 = F.linear(h, rw[p + "mlp.fc1.weight"])
+            fc1 = _ref_lin(h, p + "mlp.fc1")
             a, g = fc1.chunk(2, dim=-1)
-            x = F.linear(F.silu(a).mul_(g), rw[p + "mlp.fc2.weight"]).add_(x)
+            x = _ref_lin(F.silu(a).mul_(g), p + "mlp.fc2").add_(x)
         x = F.rms_norm(x, (self.hidden,), rw["token_refiner.final_norm.weight"], self.eps)
         out = x.to(self.device)
         del rw
         torch.cuda.empty_cache()
         return out
 
-    def nvfp4_linear(self, x, b: dict, name: str, bi: int, step_idx: int):
+    def nvfp4_linear(self, x, b: dict, name: str, bi: int, step_idx: int, lora_dict: dict | None = None):
         import torch
         import comfy_kitchen as ck
         w = b[f"{name}.weight"]
@@ -336,15 +460,16 @@ class StrataH3Engine:
         m = x.shape[0]
         needs_pad = (m % 16) != 0
         ka, kb = f"{name}.lora_A", f"{name}.lora_B"
-        has_lora = self.use_lora and (ka in b)
+        lsrc = lora_dict if lora_dict is not None else b
+        has_lora = self.use_lora and (ka in lsrc)
         qx, x_bs = ck.quantize_nvfp4(x, s_x, pad_16x=needs_pad)
         out = ck.scaled_mm_nvfp4(qx, w, s_x, w_s2, x_bs, w_bs, out_dtype=x.dtype)
         if needs_pad:
             out = out[:m]
         if has_lora:
-            # Direct in-place BF16 rank-64 residual on current stream (avoids 800 CUDA event syncs/step)
-            t_mid = torch.mm(x, b[ka].t())
-            out.addmm_(t_mid, b[kb].t())
+            # Direct in-place BF16 LoRA residual (supports any rank, e.g. official v1.1_768p rank 128/384!)
+            t_mid = torch.mm(x, lsrc[ka].t())
+            out.addmm_(t_mid, lsrc[kb].t())
         return out
 
     def adaln_mod(self, b: dict, t_emb):
@@ -409,6 +534,11 @@ class StrataH3Engine:
         import torch.nn.functional as F
         import comfy_kitchen as ck
         b = self.blocks[bi]
+        # Ping-pong async LoRA: consume current block's slot & immediately prefetch block bi+1!
+        cur_lora = self.get_block_lora(bi)
+        if self.use_lora and bi + 1 < self.num_blocks:
+            self.prefetch_lora(bi + 1)
+
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_mod(b, t_emb)
 
         h = self.norm_mod(x, b["norm1.weight"], b["norm1_f32"], shift_msa, scale_msa, segs)
@@ -428,7 +558,7 @@ class StrataH3Engine:
 
             def qkv_chunks():
                 for i in range(0, s, pchunk):
-                    yield self.nvfp4_linear(h[i:i + pchunk], b, "attn.qkv_proj", bi, step_idx)
+                    yield self.nvfp4_linear(h[i:i + pchunk], b, "attn.qkv_proj", bi, step_idx, cur_lora)
 
             pooled = self.sol_pooled.get(bi)
             first = pooled is None
@@ -457,7 +587,7 @@ class StrataH3Engine:
             del h
             attn_out = out.view(s, self.inner)
         else:
-            qkv = self.nvfp4_linear(h, b, "attn.qkv_proj", bi, step_idx)
+            qkv = self.nvfp4_linear(h, b, "attn.qkv_proj", bi, step_idx, cur_lora)
             del h
             q, k, v = qkv.split(self.inner, dim=-1)
             q = q.view(1, s, self.heads, self.head_dim)
@@ -487,32 +617,33 @@ class StrataH3Engine:
             del qkv, q, k, v
             attn_out = attn_out_3d.view(s, self.inner)
 
-        proj_out = self.nvfp4_linear(attn_out, b, "attn.out_proj", bi, step_idx)
+        proj_out = self.nvfp4_linear(attn_out, b, "attn.out_proj", bi, step_idx, cur_lora)
         del attn_out
         x = self.mod_gate(x, gate_msa, proj_out, segs)
         del proj_out
 
-        # Norm2 + AdaLN + Chunked SwiGLU MLP (using fast out-of-place silu + in-place mul_)
+        # Norm2 + AdaLN + 4-Chunk SwiGLU MLP Peak Shaving (cuts fc1 buffer from 1.09 GiB -> 0.54 GiB at 124f!)
         h = self.norm_mod(x, b["norm2.weight"], b["norm2_f32"], shift_mlp, scale_mlp, segs)
         if s <= 8192:
-            fc1 = self.nvfp4_linear(h, b, "mlp.fc1", bi, step_idx)
+            fc1 = self.nvfp4_linear(h, b, "mlp.fc1", bi, step_idx, cur_lora)
             a, g = fc1.chunk(2, dim=-1)
             act = F.silu(a).mul_(g)
             del fc1, a, g
-            mlp_out = self.nvfp4_linear(act, b, "mlp.fc2", bi, step_idx)
+            mlp_out = self.nvfp4_linear(act, b, "mlp.fc2", bi, step_idx, cur_lora)
             del act, h
-            return self.mod_gate(x, gate_mlp, mlp_out, segs)
+            x = self.mod_gate(x, gate_mlp, mlp_out, segs)
+            self.release_block_lora(bi)
+            return x
 
-        # Zero-copy chunked MLP: accumulate gate directly from fc2 output into x slice (eliminates 20 GB hs.copy_!)
-        mid = (s + 1) // 2
-        # Round split to multiple of 16 so first half needs zero pad_16x in quantize_nvfp4!
-        mid = (mid + 15) // 16 * 16
-        for start, stop in ((0, mid), (mid, s)):
-            fc1 = self.nvfp4_linear(h[start:stop], b, "mlp.fc1", bi, step_idx)
+        n_chunks = 4 if s > 20000 else 2
+        csize = (((s + n_chunks - 1) // n_chunks) + 15) // 16 * 16
+        for start in range(0, s, csize):
+            stop = min(s, start + csize)
+            fc1 = self.nvfp4_linear(h[start:stop], b, "mlp.fc1", bi, step_idx, cur_lora)
             a, g = fc1.chunk(2, dim=-1)
             act = F.silu(a).mul_(g)
             del fc1, a, g
-            mlp_part = self.nvfp4_linear(act, b, "mlp.fc2", bi, step_idx)
+            mlp_part = self.nvfp4_linear(act, b, "mlp.fc2", bi, step_idx, cur_lora)
             del act
             for sa, sb, row in segs:
                 la, lb = max(sa, start), min(sb, stop)
@@ -520,6 +651,7 @@ class StrataH3Engine:
                     x[la:lb].addcmul_(mlp_part[la - start:lb - start], gate_mlp[row].to(x.dtype))
             del mlp_part
         del h
+        self.release_block_lora(bi)
         return x
 
     def forward_step(self, video_x, audio_x, sigma_v_val: float, text_refined, text_tags,
@@ -599,7 +731,10 @@ class StrataH3Engine:
         i0 = pos.floor().long().clamp(max=tbl.shape[0] - 2)
         t_emb = torch.lerp(tbl[i0], tbl[i0 + 1], (pos - i0).unsqueeze(1))
 
-        # 50 DiT blocks
+        # 50 DiT blocks with Ping-Pong async LoRA prefetch
+        self.reset_lora_pipeline()
+        if self.use_lora:
+            self.prefetch_lora(0)
         for bi in range(self.num_blocks):
             h = self.forward_block(h, t_emb, mod_segments, rope_freqs, bi, step_idx, sink_blocks, sink_q)
 

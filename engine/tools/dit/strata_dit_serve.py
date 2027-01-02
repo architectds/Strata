@@ -52,9 +52,13 @@ COMFY_ROOT = Path(r"D:\ai\ComfyUI\ComfyUI")
 OUT_ROOT = Path(r"D:\ai\video\outputs")
 UPLOAD_ROOT = OUT_ROOT / "uploads"
 UI_HTML_PATH = THIS_DIR / "studio_ui.html"
-SDIT_H3_DEFAULT = Path(r"D:\ai\video\sdit\h3_fl2va_turbo4_nvfp4.sdit")
-SDIT_WAN_HI_DEFAULT = Path(r"D:\ai\video\sdit\wan22_i2v_high_nvfp4.sdit")
-SDIT_WAN_LO_DEFAULT = Path(r"D:\ai\video\sdit\wan22_i2v_low_nvfp4.sdit")
+SDIT_H3_DEFAULT = Path(r"D:\ai\video\sdit\h3_fl2va_turbo8_v11_768p_nvfp4.sdit")
+DEFAULT_S2V_NEG = (
+    "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，"
+    "最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，"
+    "画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，"
+    "杂乱的背景，三条腿，背景人很多，倒着走"
+)
 
 
 def get_lan_ip() -> str:
@@ -121,22 +125,21 @@ def compute_gpu_plan(engine: str, dit_gpu: int = 0, peer_gpu: int = 1, mode: str
             ]
         modes = ["ulysses_sage3", "sage3", "dense", "hybrid", "spark20", "spark15"]
     else:
-        scratch_gb = 2.1 if mode in ("sage3", "dense") else 1.5
         plan_gpus = [
             {
-                "role": "dit_high_noise",
+                "role": "s2v_stage0_blocks_0_19",
                 "gpu": dit_gpu,
-                "components": ["wan22_i2v_high_nvfp4.sdit (7.81 GiB)", "wan_2.1_vae (0.24 GiB)", f"activations_{mode} ({scratch_gb:.1f} GiB)"],
-                "required_gb": round(8.05 + scratch_gb, 2),
+                "components": ["wan2.2_s2v_14B_fp8_scaled blocks 0..19 + audio_enc (~8.0 GiB)", "wan_2.1_vae (0.24 GiB)", "activations (~2.5 GiB)"],
+                "required_gb": 10.75,
             },
             {
-                "role": "dit_low_noise_and_vae",
+                "role": "s2v_stage1_blocks_20_39",
                 "gpu": peer_gpu if n_gpu > peer_gpu else dit_gpu,
-                "components": ["wan22_i2v_low_nvfp4.sdit (7.81 GiB)", "wan_2.1_vae (0.24 GiB)", f"activations_{mode} ({scratch_gb:.1f} GiB)"],
-                "required_gb": round(8.05 + scratch_gb, 2),
+                "components": ["wan2.2_s2v_14B_fp8_scaled blocks 20..39 + head (~8.0 GiB)", "wan_2.1_vae (0.24 GiB)", "activations (~2.5 GiB)"],
+                "required_gb": 10.75,
             },
         ]
-        modes = ["sage3", "dense", "spark20", "spark15"]
+        modes = ["quality_20", "fast_8", "quality_int8", "fast_int8"]
 
     feasible = True
     warnings_list = []
@@ -338,8 +341,25 @@ def _encode_h3_prompt_subprocess(prompt: str, width: int, height: int, length: i
                 pass
 
 
-def _encode_wan_prompt_subprocess(prompt: str, gpu: int = 1) -> dict:
-    """Encode Wan 2.2 UMT5 prompt on GPU via JSON-args subprocess (zero code injection, 0 leaked VRAM)."""
+def _validate_uploaded_audio(path_str: str | None) -> str | None:
+    """Restrict audio inputs strictly to verified WAV files inside UPLOAD_ROOT."""
+    if not path_str:
+        return None
+    p = Path(path_str).resolve()
+    root = UPLOAD_ROOT.resolve()
+    if root not in p.parents or not p.is_file():
+        raise ValueError("Invalid audio_path: must be a file uploaded via /api/upload_audio.")
+    if p.stat().st_size > 80 * 1024 * 1024:
+        raise ValueError("Uploaded audio exceeds 80 MB limit.")
+    import av
+    with av.open(str(p)) as c:
+        if not c.streams.audio:
+            raise ValueError("Uploaded file contains no audio stream.")
+    return str(p)
+
+
+def _encode_wan_prompt_subprocess(prompt: str, negative_prompt: str = "", gpu: int = 1) -> dict:
+    """Encode Wan 2.2 UMT5 positive + negative prompt on GPU via JSON-args subprocess (zero code injection, 0 leaked VRAM)."""
     import torch
 
     with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as tf_out:
@@ -349,6 +369,7 @@ def _encode_wan_prompt_subprocess(prompt: str, gpu: int = 1) -> dict:
             "this_dir": str(THIS_DIR),
             "gpu": int(gpu),
             "prompt": str(prompt),
+            "negative_prompt": str(negative_prompt or ""),
             "out_path": out_path,
         }, tf_in)
         cfg_path = tf_in.name
@@ -363,7 +384,7 @@ def _encode_wan_prompt_subprocess(prompt: str, gpu: int = 1) -> dict:
         "with torch.inference_mode():\n"
         "    clip = nodes.CLIPLoader().load_clip('umt5_xxl_fp8_e4m3fn_scaled.safetensors', type='wan', device='default')[0]\n"
         "    pos = nodes.CLIPTextEncode().encode(clip, cfg['prompt'])[0]\n"
-        "    neg = nodes.CLIPTextEncode().encode(clip, '')[0]\n"
+        "    neg = nodes.CLIPTextEncode().encode(clip, cfg['negative_prompt'])[0]\n"
         "    torch.cuda.synchronize()\n"
         "torch.save({'pos': pos, 'neg': neg}, cfg['out_path'])\n"
     )
@@ -384,27 +405,25 @@ class StudioRuntime:
     """Unified multi-engine manager powering both the LAN Web Studio UI and JSON API.
 
     Cleanly manages VRAM across 2x RTX 5070 Ti (16 GB each) for:
-      - `h3` (`ulysses_sage3` 2-GPU Full Dense ~13s/s, or 1-GPU `sage3`/`hybrid`/`spark20`/`spark15`)
-      - `wan22` (`sage3` 2-GPU Full Dense ~4.8s/s, `spark15`, `spark20`, `dense`)
+      - `h3`: MiniMax H3 768p+Stereo Audio (official lightx2v v1.1_768p 8-step LoRA or pure 20-step base)
+      - `s2v`: Wan2.2-S2V-14B Audio-Driven Lip-Sync (2-GPU Pipeline Parallel FP8 + Sage3, 5s-60s+ auto continuation)
     """
 
-    def __init__(self, sdit_h3: Path, sdit_wan_hi: Path, sdit_wan_lo: Path,
+    def __init__(self, sdit_h3: Path,
                  dit_gpu: int = 0, peer_gpu: int = 1, cache_size: int = 32,
                  preload_engine: str = "none"):
         self.sdit_h3 = sdit_h3
-        self.sdit_wan_hi = sdit_wan_hi
-        self.sdit_wan_lo = sdit_wan_lo
         self.dit_gpu = dit_gpu
         self.peer_gpu = peer_gpu
         self.cache = LRUContentCache(cache_size)
         self.lock = threading.Lock()
 
-        self.active_engine: str | None = None  # "h3_single", "h3_ulysses", "wan22", or None
+        self.active_engine: str | None = None  # "h3_single", "h3_ulysses", "s2v", or None
         self._h3_single = None
         self._h3_vaes = None  # (v_vae_gpu1, a_vae_gpu1)
         self._h3_ulysses = None
-        self._wan_models = None  # (m_high, m_low)
-        self._wan_vaes = None  # [(g0, v0), (g1, v1)]
+        self._s2v = None
+        self._s2v_vaes = None  # [(g0, v0), (g1, v1)]
         self.loaded_s = 0.0
 
         # Async job state for Web Studio live progress polling
@@ -413,9 +432,9 @@ class StudioRuntime:
         self._job_counter = 0
 
         _register_extra_model_paths()
-        if preload_engine == "wan22":
+        if preload_engine == "s2v":
             t0 = time.perf_counter()
-            self._ensure_wan22()
+            self._ensure_s2v(use_distill_lora=False, attn_mode="sage3")
             self.loaded_s = round(time.perf_counter() - t0, 3)
         elif preload_engine == "h3":
             t0 = time.perf_counter()
@@ -437,17 +456,16 @@ class StudioRuntime:
                 self._h3_ulysses.close()
             except Exception:
                 pass
-        if self._wan_models is not None:
-            for m in self._wan_models:
-                try:
-                    m.close()
-                except Exception:
-                    pass
+        if self._s2v is not None:
+            try:
+                self._s2v.close()
+            except Exception:
+                pass
         self._h3_single = None
         self._h3_vaes = None
         self._h3_ulysses = None
-        self._wan_models = None
-        self._wan_vaes = None
+        self._s2v = None
+        self._s2v_vaes = None
         self.active_engine = None
         gc.collect()
         for g in range(torch.cuda.device_count()):
@@ -497,28 +515,33 @@ class StudioRuntime:
         )
         self.active_engine = "h3_ulysses"
 
-    def _ensure_wan22(self):
+    def _ensure_s2v(self, use_distill_lora: bool = False, attn_mode: str = "sage3"):
         import torch
         import nodes
-        from strata_dit_wan_e2e import StrataWanModel
+        from strata_dit_s2v_e2e import DualGpuPipelineWanS2V, WAN_VAE_NAME
 
-        if self.active_engine == "wan22" and self._wan_models is not None:
+        if (
+            self.active_engine == "s2v"
+            and self._s2v is not None
+            and self._s2v.use_distill_lora == bool(use_distill_lora)
+        ):
+            self._s2v.attn_mode = attn_mode
             return
         self._release_all()
-        self._set_job(stage="Loading LightWan 2.2 Dual-GPU (.sdit)...", progress_pct=12)
-        with concurrent.futures.ThreadPoolExecutor(2) as ex:
-            f_hi = ex.submit(StrataWanModel, self.sdit_wan_hi, self.dit_gpu, "sage3", 0.20, 1.0, 256, 25, 0)
-            f_lo = ex.submit(StrataWanModel, self.sdit_wan_lo, self.peer_gpu, "sage3", 0.20, 1.0, 256, 25, 0)
-            m_high, m_low = f_hi.result(), f_lo.result()
+        tag = "8-step Distill LoRA" if use_distill_lora else "Official 20-step Base"
+        self._set_job(stage=f"Loading Wan2.2-S2V-14B 2-GPU Pipeline ({tag})...", progress_pct=12)
+        self._s2v = DualGpuPipelineWanS2V(
+            gpu0=self.dit_gpu, gpu1=self.peer_gpu,
+            use_distill_lora=use_distill_lora, attn_mode=attn_mode,
+        )
         vaes = []
         for g_idx in (self.dit_gpu, self.peer_gpu):
             vdev = torch.device(f"cuda:{g_idx}")
-            vm = nodes.VAELoader().load_vae("wan_2.1_vae.safetensors")[0]
+            vm = nodes.VAELoader().load_vae(WAN_VAE_NAME)[0]
             vm.device = vdev; vm.patcher.load_device = vdev; vm.first_stage_model.to(vdev)
             vaes.append((g_idx, vm))
-        self._wan_models = (m_high, m_low)
-        self._wan_vaes = vaes
-        self.active_engine = "wan22"
+        self._s2v_vaes = vaes
+        self.active_engine = "s2v"
 
     def _decode_h3_dual_vae(self, v_lat, a_lat, length: int, encode_tail_frames: int = 0):
         """Dual-GPU Temporal-Tile H3 Video VAE (56.27 dB PSNR, 5.9s) + Audio VAE.
@@ -681,7 +704,7 @@ class StudioRuntime:
             else:
                 self._set_job(stage=f"{seg_prefix}Encoding Prompt (Qwen3-VL-32B)...", progress_pct=int(100 * seg_i / segments) + 3, detail="Running Qwen3-VL on GPU 1")
                 t_te0 = time.perf_counter()
-                if self.active_engine in ("h3_ulysses", "wan22"):
+                if self.active_engine in ("h3_ulysses", "s2v"):
                     self._release_all()
                 elif self.active_engine == "h3_single" and self._h3_vaes is not None:
                     self._h3_vaes[0].first_stage_model.to("cpu")
@@ -699,7 +722,8 @@ class StudioRuntime:
                     "text_raw": cond[0][0],
                     "text_tags": cond[0][1].get("minimax_token_tags", None),
                     "init_keyframes": cond[0][1].get("minimax_keyframes", None),
-                    "text_refined_cpu": None,
+                    "text_refined_lora": None,
+                    "text_refined_base": None,
                 }
                 self.cache.put(cache_key, text_cached)
 
@@ -731,10 +755,11 @@ class StudioRuntime:
                 dit_dev = eng.device
                 inv_freq = eng.g["rope.inv_freq"]
 
-            if text_cached["text_refined_cpu"] is None:
+            ref_slot = "text_refined_lora" if use_lora else "text_refined_base"
+            if text_cached.get(ref_slot) is None:
                 t_ref0 = time.perf_counter()
                 with torch.inference_mode():
-                    text_cached["text_refined_cpu"] = eng.preprocess_text_embeds(text_cached["text_raw"]).cpu()
+                    text_cached[ref_slot] = eng.preprocess_text_embeds(text_cached["text_raw"]).cpu()
                     torch.cuda.synchronize(dit_dev)
                 total_ref_s += time.perf_counter() - t_ref0
 
@@ -764,7 +789,7 @@ class StudioRuntime:
             sigmas = comfy.samplers.simple_scheduler(ms, steps).to(dit_dev)
 
             torch.cuda.set_device(dit_dev)  # the previous segment's VAE step leaves the peer GPU selected
-            text_refined = text_cached["text_refined_cpu"].to(dit_dev)
+            text_refined = text_cached[ref_slot].to(dit_dev)
             rope_arg = rope_freqs_cpu if is_ulysses else rope_freqs_cpu.to(dit_dev)
             text_tags = text_cached["text_tags"]
 
@@ -936,154 +961,187 @@ class StudioRuntime:
             "cache_stats": self.cache.stats(),
         }
 
-    def _generate_wan22(self, req: dict) -> dict:
+    def _generate_s2v(self, req: dict) -> dict:
         import torch
-        import nodes
         import numpy as np
         from PIL import Image
         import comfy.sample
         import comfy.samplers
         import comfy.model_sampling
         import comfy.latent_formats
-        import comfy.model_management as mm
-        from comfy_extras.nodes_wan import WanImageToVideo
-        from strata_dit_wan_e2e import save_mp4_video, decode_wan_dual_vae
+        from comfy_extras.nodes_audio_encoder import AudioEncoderLoader, AudioEncoderEncode
+        from comfy_extras.nodes_wan import wan_sound_to_video
+        from strata_dit_s2v_e2e import (
+            S2V_AUDIO_ENC_NAME, load_audio_file, decode_wan_dual_vae, save_mp4_s2v,
+        )
 
         t_wall0 = time.perf_counter()
         raw_prompt = str(req.get("prompt", ""))[:4000]
         if not raw_prompt.strip():
             raise ValueError("Prompt must not be empty.")
+        neg_prompt = str(req.get("negative_prompt", DEFAULT_S2V_NEG))[:2000]
         first_frame_path = _validate_uploaded_image(req.get("first_frame_path"))
-        mode = req.get("mode", "sage3")
+        audio_path = _validate_uploaded_audio(req.get("audio_path"))
+        if not audio_path:
+            raise ValueError("Wan2.2-S2V-14B requires an uploaded audio file (WAV/MP3/M4A via /api/upload_audio).")
+
+        mode = req.get("mode", "quality_20")
+        use_distill = mode in ("fast_8", "fast_int8")
+        attn_mode = "dense" if mode in ("quality_int8", "fast_int8") else "sage3"
         base_seed = int(req.get("seed", 42))
-        steps = max(2, min(20, int(req.get("steps", 4))))
-        # Wan 2.2 requires width/height divisible by 16 (patchify 1x2x2 over H//8, W//8) and length = 4k + 1
+        default_steps = 8 if use_distill else 20
+        default_cfg = 1.0 if use_distill else 4.5
+        steps = max(4, min(40, int(req.get("steps", default_steps))))
+        cfg = max(1.0, min(10.0, float(req.get("cfg", default_cfg))))
         width = max(256, min(1280, (int(req.get("width", 832)) // 16) * 16))
         height = max(256, min(720, (int(req.get("height", 480)) // 16) * 16))
-        length = ((max(17, min(121, int(req.get("length", 81)))) - 1) // 4) * 4 + 1
-        segments = max(1, min(8, int(req.get("segments", 1))))
+        # Official WanSoundImageToVideo window size: 77 frames (~4.81s @ 16fps -> 20 latent frames)
+        win_len = ((max(29, min(97, int(req.get("length", 77)))) - 1) // 4) * 4 + 1
         decode_vae = bool(req.get("decode_vae", True))
-        seg_prompts = _split_storyboard_prompts(raw_prompt, segments)
 
-        # Pre-encode any uncached UMT5 prompts on a CLEAN GPU 1 (~4s vs 37s CPU, zero WDDM spill / OOM!).
-        # Release any resident model (including Wan 2.2) first; 96 GB pinned RAM reloads Wan 2.2 in ~1.3s!
+        # 1. Decode uploaded audio & determine window count (auto-match full audio length up to 14 windows ~67s!)
+        orig_audio = load_audio_file(audio_path, target_sr=48000)
+        aud_dur_s = float(orig_audio["waveform"].shape[-1]) / float(orig_audio["sample_rate"])
+        req_segments = int(req.get("segments", 0))
+        if req_segments > 0:
+            n_windows = max(1, min(14, req_segments))
+        else:
+            # 1 window produces ((win_len - 1)//4 + 1)*4 = win_len + 3 frames of audio coverage (~4.8-5.0s)
+            n_windows = max(1, min(14, math.ceil((aud_dur_s * 16.0) / float(win_len))))
+        seg_prompts = _split_storyboard_prompts(raw_prompt, n_windows)
+
+        # 2. Pre-encode any uncached UMT5 prompts on CLEAN GPU 1 (releases GPU 1 first to avoid WDDM OOM!)
         total_te_s = total_dit_s = total_vae_s = 0.0
         any_cache_hit = False
         last_cache_key = ""
-        for seg_i, sp in enumerate(seg_prompts):
-            tk = hashlib.sha256(json.dumps({"e": "wan22_txt", "p": sp}, sort_keys=True).encode()).hexdigest()[:24]
+        for sp in seg_prompts:
+            tk = hashlib.sha256(json.dumps({"e": "s2v_txt", "p": sp, "n": neg_prompt}, sort_keys=True).encode()).hexdigest()[:24]
             if self.cache.get(tk) is None:
                 self._set_job(stage="Encoding Prompt (UMT5 GPU)...", progress_pct=4)
                 t_te0 = time.perf_counter()
                 if self.active_engine is not None:
                     self._release_all()
-                enc = _encode_wan_prompt_subprocess(sp, gpu=self.peer_gpu)
-                pos_txt, neg_txt = enc["pos"], enc["neg"]
+                enc = _encode_wan_prompt_subprocess(sp, negative_prompt=neg_prompt, gpu=self.peer_gpu)
                 total_te_s += time.perf_counter() - t_te0
-                self.cache.put(tk, {"pos": pos_txt, "neg": neg_txt})
+                self.cache.put(tk, {"pos": enc["pos"], "neg": enc["neg"]})
             else:
                 any_cache_hit = True
 
-        self._ensure_wan22()
-        m_high, m_low = self._wan_models
-        if mode == "sage3":
-            m_high.attn_mode = "sage3"; m_low.attn_mode = "sage3"
-        elif mode == "dense":
-            m_high.attn_mode = "dense"; m_low.attn_mode = "dense"
-        elif mode == "hybrid":
-            m_high.attn_mode = "sage3"
-            m_low.attn_mode, m_low.topk_ratio, m_low.frame0_sinks, m_low.sink_q_blocks = "spark", 0.20, 25, 0
-        elif mode == "spark20":
-            for m in (m_high, m_low):
-                m.attn_mode, m.topk_ratio, m.frame0_sinks, m.sink_q_blocks = "spark", 0.20, 25, 0
-        elif mode == "spark15":
-            for m in (m_high, m_low):
-                m.attn_mode, m.topk_ratio, m.frame0_sinks, m.sink_q_blocks = "spark", 0.15, 25, 0
+        # 3. Load 2-GPU Pipeline-Parallel Wan2.2-S2V-14B + Dual-GPU Wan 2.1 VAEs
+        self._ensure_s2v(use_distill_lora=use_distill, attn_mode=attn_mode)
+        s2v = self._s2v
+        vae_gpu1 = self._s2v_vaes[1][1]
+
+        # 4. Encode ENTIRE uploaded audio once with wav2vec2_large_english_fp16 on GPU 1 (~0.1-0.4s)
+        t_aud0 = time.perf_counter()
+        self._set_job(stage=f"Encoding Audio ({aud_dur_s:.1f}s via wav2vec2)...", progress_pct=15)
+        aud_16k = load_audio_file(audio_path, target_sr=16000)
+        with torch.inference_mode():
+            torch.cuda.set_device(self.peer_gpu)
+            ae_model = AudioEncoderLoader.execute(S2V_AUDIO_ENC_NAME)[0]
+            aud_enc_out = AudioEncoderEncode.execute(ae_model, aud_16k)[0]
+            del ae_model, aud_16k
+            torch.cuda.empty_cache()
+        total_te_s += time.perf_counter() - t_aud0
+
+        # 5. Prepare Reference Image tensor [1, H, W, 3]
+        if first_frame_path and Path(first_frame_path).exists():
+            im = Image.open(first_frame_path).convert("RGB").resize((width, height), Image.LANCZOS)
+            ref_img = torch.from_numpy(np.array(im, dtype=np.float32) / 255.0).unsqueeze(0)
         else:
-            raise ValueError(f"Unsupported Wan22 mode: {mode}")
+            from bench_baseline import make_test_image
+            ref_img = make_test_image(width, height)
 
         lat_fmt = comfy.latent_formats.Wan21()
         ms = comfy.model_sampling.ModelSamplingDiscreteFlow()
         ms.set_parameters(shift=5.0, multiplier=1000)
         sigmas_cpu = comfy.samplers.simple_scheduler(ms, steps)
-        split_step = steps // 2
 
         all_step_times = []
         p0 = p1 = 0.0
         all_imgs = None
-        tail_frame_tensor = None
+        prev_motion_lat = None
+        frame_offset = 0
 
-        for seg_i in range(segments):
-            seg_prompt = seg_prompts[seg_i]
-            seg_seed = base_seed + seg_i
-            seg_prefix = f"[Seg {seg_i+1}/{segments}] " if segments > 1 else ""
-            seg_base_pct = int(92 * seg_i / segments)
-            seg_span_pct = int(92 / segments)
+        for win_i in range(n_windows):
+            seg_prompt = seg_prompts[win_i]
+            seg_seed = base_seed + win_i
+            seg_prefix = f"[Win {win_i+1}/{n_windows}] " if n_windows > 1 else ""
+            seg_base_pct = int(90 * win_i / n_windows) + 6
+            seg_span_pct = int(90 / n_windows)
 
-            txt_key = hashlib.sha256(json.dumps({"e": "wan22_txt", "p": seg_prompt}, sort_keys=True).encode()).hexdigest()[:24]
-            last_cache_key = txt_key
-            tc = self.cache.get(txt_key)
-            pos_txt, neg_txt = tc["pos"], tc["neg"]
+            tk = hashlib.sha256(json.dumps({"e": "s2v_txt", "p": seg_prompt, "n": neg_prompt}, sort_keys=True).encode()).hexdigest()[:24]
+            last_cache_key = tk
+            tc = self.cache.get(tk)
 
-            # Build I2V concat_cond from verified uploaded image (seg 0) OR exact tail frame tensor (seg >= 1)!
-            t_i2v0 = time.perf_counter()
-            if tail_frame_tensor is not None:
-                start_img = tail_frame_tensor
-            elif first_frame_path and Path(first_frame_path).exists():
-                im = Image.open(first_frame_path).convert("RGB").resize((width, height))
-                start_img = torch.from_numpy(np.array(im, dtype=np.float32) / 255.0).unsqueeze(0)
-            else:
-                from bench_baseline import make_test_image
-                start_img = make_test_image(width, height)
+            # Build exact ComfyUI WanSoundImageToVideo / Extend conditioning
             with torch.inference_mode():
                 torch.cuda.set_device(self.peer_gpu)
-                pos, _neg, _lat = WanImageToVideo.execute(pos_txt, neg_txt, self._wan_vaes[1][1], width, height, length, 1, start_image=start_img)
-                torch.cuda.empty_cache()  # free transient VAE encode blocks before GPU 1 Low-Noise DiT
-            total_te_s += time.perf_counter() - t_i2v0
+                pos_c, neg_c, out_lat, next_offset = wan_sound_to_video(
+                    tc["pos"], tc["neg"], vae_gpu1, width, height, win_len, 1,
+                    frame_offset=frame_offset,
+                    ref_image=ref_img,
+                    audio_encoder_output=aud_enc_out,
+                    ref_motion_latent=prev_motion_lat,
+                )
+                torch.cuda.empty_cache()
+            frame_offset = next_offset
 
-            c_img = lat_fmt.process_in(pos[0][1]["concat_latent_image"].float())
-            c_mask = (1.0 - pos[0][1]["concat_mask"].float()).repeat(1, 4, 1, 1, 1)
-            concat_cpu = torch.cat([c_mask, c_img], dim=1)
-            ctx_cpu = pos[0][0].to(torch.bfloat16)
+            pos_d = pos_c[0][1]
+            neg_d = neg_c[0][1]
+            ctx_pos = pos_c[0][0].to(torch.bfloat16)
+            ctx_neg = neg_c[0][0].to(torch.bfloat16)
+            ae_pos = pos_d.get("audio_embed", None)
+            ae_neg = neg_d.get("audio_embed", None)
+            ref_lat_raw = pos_d["reference_latents"][-1] if pos_d.get("reference_latents") else None
+            ref_lat = lat_fmt.process_in(ref_lat_raw.float()) if ref_lat_raw is not None else None
+            ctrl_raw = pos_d.get("control_video", None)
+            ctrl_vid = lat_fmt.process_in(ctrl_raw.float()) if ctrl_raw is not None else None
+            rm_raw = pos_d.get("reference_motion", None)
+            ref_motion = lat_fmt.process_in(rm_raw.float()) if rm_raw is not None else None
 
-            concat_hi = concat_cpu.to(m_high.device, dtype=torch.float32)
-            concat_lo = concat_cpu.to(m_low.device, dtype=torch.float32)
-            ctx_hi = ctx_cpu.to(m_high.device)
-            ctx_lo = ctx_cpu.to(m_low.device)
-
-            empty_shape = (1, 16, ((length - 1) // 4) + 1, height // 8, width // 8)
-            m_high.clear_clip_cache()
-            m_low.clear_clip_cache()
+            empty_shape = tuple(out_lat["samples"].shape)
             torch.cuda.set_device(self.dit_gpu)
             torch.cuda.reset_peak_memory_stats(self.dit_gpu)
             torch.cuda.reset_peak_memory_stats(self.peer_gpu)
-            self._set_job(stage=f"{seg_prefix}Wan 2.2 DiT (0/{steps})", progress_pct=seg_base_pct + 8, detail=f"{mode} · Dual-GPU Zero-Swap")
+            self._set_job(stage=f"{seg_prefix}S2V DiT (0/{steps})", progress_pct=seg_base_pct, detail=f"{mode} · cfg={cfg} · {width}×{height}")
 
             with torch.inference_mode():
                 noise = comfy.sample.prepare_noise(torch.zeros(empty_shape), seg_seed)
-                x = (noise * sigmas_cpu[0]).to(m_high.device, dtype=torch.float32)
+                x = (noise * sigmas_cpu[0]).to(s2v.dev0, dtype=torch.float32)
                 step_times = []
                 t_dit0 = time.perf_counter()
                 for i in range(steps):
                     t_s0 = time.perf_counter()
                     sigma = float(sigmas_cpu[i])
                     sigma_next = float(sigmas_cpu[i + 1])
-                    if i < split_step:
-                        model, cc, cx = m_high, concat_hi, ctx_hi
+                    t_val = sigma * 1000.0
+                    v_pos = s2v.forward_step(
+                        x, t_val, ctx_pos,
+                        audio_embed=ae_pos, reference_latent=ref_lat,
+                        control_video=ctrl_vid, reference_motion=ref_motion,
+                    )
+                    if cfg > 1.01:
+                        v_neg = s2v.forward_step(
+                            x, t_val, ctx_neg,
+                            audio_embed=ae_neg, reference_latent=ref_lat,
+                            control_video=ctrl_vid, reference_motion=ref_motion,
+                        )
+                        v_pred = v_neg + cfg * (v_pos - v_neg)
+                        del v_neg
                     else:
-                        if i == split_step:
-                            x = x.to(m_low.device)
-                        model, cc, cx = m_low, concat_lo, ctx_lo
-                    v_pred = model.forward_step(x, cc, sigma * 1000.0, cx).float()
+                        v_pred = v_pos
+                    del v_pos
                     x = x + (sigma_next - sigma) * v_pred
-                    torch.cuda.synchronize(model.device)
+                    del v_pred
+                    torch.cuda.synchronize(s2v.dev0)
                     dt = round(time.perf_counter() - t_s0, 3)
                     step_times.append(dt)
-                    rem_steps = (steps - i - 1) + (segments - seg_i - 1) * steps
+                    rem_steps = (steps - i - 1) + (n_windows - win_i - 1) * steps
                     self._set_job(
-                        stage=f"{seg_prefix}Wan 2.2 Step {i+1}/{steps} ({dt:.2f} s/it)",
-                        progress_pct=min(94, seg_base_pct + int(seg_span_pct * 0.78 * (i + 1) / max(1, steps))),
-                        detail=f"GPU {'0 High' if i < split_step else '1 Low'} · ETA ~{dt*rem_steps+(segments-seg_i)*4.5:.0f}s",
+                        stage=f"{seg_prefix}S2V Step {i+1}/{steps} ({dt:.2f} s/it)",
+                        progress_pct=min(95, seg_base_pct + int(seg_span_pct * 0.85 * (i + 1) / max(1, steps))),
+                        detail=f"2-GPU Pipeline FP8 · ETA ~{dt * rem_steps + (n_windows - win_i) * 4.5:.0f}s",
                     )
                 total_dit_s += time.perf_counter() - t_dit0
                 all_step_times.extend(step_times)
@@ -1091,47 +1149,55 @@ class StudioRuntime:
 
             p0 = max(p0, round(torch.cuda.max_memory_allocated(self.dit_gpu) / (1024 ** 3), 2))
             p1 = max(p1, round(torch.cuda.max_memory_allocated(self.peer_gpu) / (1024 ** 3), 2))
-            del concat_hi, concat_lo, ctx_hi, ctx_lo, x, noise
+            del x, noise, ctx_pos, ctx_neg, ae_pos, ae_neg, ref_lat, ctrl_vid, ref_motion
+            for g in (self.dit_gpu, self.peer_gpu):
+                with torch.cuda.device(g):
+                    torch.cuda.empty_cache()
 
-            if decode_vae or segments > 1:
-                self._set_job(stage=f"{seg_prefix}Dual-GPU Parallel VAE Decode...", progress_pct=min(95, seg_base_pct + int(seg_span_pct * 0.90)))
+            # Feed this window's latent tail directly into the next window's FramePackMotioner!
+            prev_motion_lat = v_lat if prev_motion_lat is None else torch.cat([prev_motion_lat, v_lat], dim=2)[:, :, -19:]
+
+            if decode_vae:
+                self._set_job(stage=f"{seg_prefix}Dual-GPU Parallel VAE Decode...", progress_pct=min(96, seg_base_pct + int(seg_span_pct * 0.94)))
                 tv0 = time.perf_counter()
-                seg_imgs = decode_wan_dual_vae(v_lat, self._wan_vaes, length)
+                seg_imgs = decode_wan_dual_vae(v_lat, self._s2v_vaes, win_len)
                 total_vae_s += time.perf_counter() - tv0
                 for g in (self.dit_gpu, self.peer_gpu):
                     with torch.cuda.device(g):
                         torch.cuda.empty_cache()
-                # Exact tail frame becomes next segment's start_image!
                 if all_imgs is None:
                     all_imgs = seg_imgs
                 else:
-                    # Per-RGB-channel gain+offset exposure calibration against exact anchor frame (eliminates 5s brightness pop!)
+                    # Gentle per-RGB exposure continuity calibration across S2V windows
                     ref_f = all_imgs[-1:].float()
                     cur_f = seg_imgs[:1].float()
                     ref_m = ref_f.mean(dim=(0, 1, 2), keepdim=True)
                     cur_m = cur_f.mean(dim=(0, 1, 2), keepdim=True)
                     ref_s = ref_f.std(dim=(0, 1, 2), keepdim=True).clamp(min=1e-4)
                     cur_s = cur_f.std(dim=(0, 1, 2), keepdim=True).clamp(min=1e-4)
-                    gain = (ref_s / cur_s).clamp(0.90, 1.10)
-                    bias = (ref_m - cur_m * gain).clamp(-0.05, 0.05)
-                    seg_tail = (seg_imgs[1:].float() * gain + bias).clamp(0.0, 1.0).to(all_imgs.dtype)
-                    all_imgs = torch.cat([all_imgs, seg_tail], dim=0)
-                tail_frame_tensor = all_imgs[-1:].clamp(0, 1).contiguous()
+                    gain = (ref_s / cur_s).clamp(0.92, 1.08)
+                    bias = (ref_m - cur_m * gain).clamp(-0.04, 0.04)
+                    seg_adj = (seg_imgs.float() * gain + bias).clamp(0.0, 1.0).to(all_imgs.dtype)
+                    all_imgs = torch.cat([all_imgs, seg_adj], dim=0)
 
         out_mp4 = None
         media_url = None
         mux_s = 0.0
-        total_frames = int(all_imgs.shape[0]) if all_imgs is not None else length
+        # Trim trailing excess frames beyond uploaded audio duration (keep >= 16 frames)
+        if all_imgs is not None and req_segments == 0:
+            target_f = max(16, int(round(aud_dur_s * 16.0)))
+            if len(all_imgs) > target_f + 4:
+                all_imgs = all_imgs[:target_f]
+        total_frames = int(all_imgs.shape[0]) if all_imgs is not None else (win_len * n_windows)
         if decode_vae and all_imgs is not None:
             OUT_ROOT.mkdir(parents=True, exist_ok=True)
             slug = re.sub(r"[^a-zA-Z0-9]+", "_", seg_prompts[0][:24]).strip("_").lower() or "clip"
-            seg_tag = f"_{segments}x" if segments > 1 else ""
-            # Always write strictly inside OUT_ROOT (ignore any untrusted user out_path!)
-            out_path = OUT_ROOT / f"wan22_{mode}{seg_tag}_{slug}_s{base_seed}_{int(time.time())}.mp4"
+            win_tag = f"_{n_windows}w" if n_windows > 1 else ""
+            out_path = OUT_ROOT / f"s2v_{mode}{win_tag}_{slug}_s{base_seed}_{int(time.time())}.mp4"
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            self._set_job(stage="Encoding H.264 NVENC MP4...", progress_pct=97, detail=out_path.name)
+            self._set_job(stage="Encoding BT.709 H.264 NVENC + Stereo Audio...", progress_pct=98, detail=out_path.name)
             tm0 = time.perf_counter()
-            out_mp4 = str(save_mp4_video(all_imgs, out_path, fps=16.0, save_keyframes=False))
+            out_mp4 = str(save_mp4_s2v(all_imgs, out_path, fps=16.0, audio=orig_audio))
             mux_s = time.perf_counter() - tm0
             del all_imgs
             for g in (self.dit_gpu, self.peer_gpu):
@@ -1145,7 +1211,8 @@ class StudioRuntime:
 
         wall_s = time.perf_counter() - t_wall0
         return {
-            "engine": "wan22", "mode": mode, "seed": base_seed, "steps": steps, "segments": segments,
+            "engine": "s2v", "mode": mode, "seed": base_seed, "steps": steps, "cfg": cfg,
+            "windows": n_windows, "audio_duration_s": round(aud_dur_s, 2),
             "resolution": [width, height, total_frames],
             "cond_cache_hit": any_cache_hit, "cond_cache_key": last_cache_key,
             "out_mp4": out_mp4, "out_name": Path(out_mp4).name if out_mp4 else None, "media_url": media_url,
@@ -1163,8 +1230,10 @@ class StudioRuntime:
     def generate(self, req: dict) -> dict:
         eng = req.get("engine", "h3")
         with self.lock:
+            if eng == "s2v":
+                return self._generate_s2v(req)
             if eng == "wan22":
-                return self._generate_wan22(req)
+                raise ValueError("LightWan 2.2 I2V has been replaced by Wan2.2-S2V-14B (engine='s2v').")
             return self._generate_h3(req)
 
     def start_async_job(self, req: dict) -> tuple[bool, dict]:
@@ -1374,8 +1443,8 @@ def make_handler(runtime: StudioRuntime, started_ts: float, lan_url: str, defaul
                 return
             path = urlparse(self.path).path
             n = int(self.headers.get("Content-Length", "0"))
-            if n > 32 * 1024 * 1024:
-                self._send_json(413, {"error": "Request body exceeds 32 MB limit."})
+            if n > 75 * 1024 * 1024:
+                self._send_json(413, {"error": "Request body exceeds 75 MB limit."})
                 return
             raw = self.rfile.read(n) if n > 0 else b"{}"
             try:
@@ -1405,6 +1474,49 @@ def make_handler(runtime: StudioRuntime, started_ts: float, lan_url: str, defaul
                     self._send_json(200, {"path": str(dest), "bytes": dest.stat().st_size})
                 except Exception as e:
                     self._send_json(400, {"error": str(e)})
+            elif path == "/api/upload_audio":
+                try:
+                    import av
+                    import numpy as np
+                    from scipy.io import wavfile
+                    data_url = str(body.get("data_url", ""))
+                    if "," in data_url:
+                        data_url = data_url.split(",", 1)[1]
+                    blob = base64.b64decode(data_url, validate=True)
+                    if len(blob) > 55 * 1024 * 1024:
+                        raise ValueError("Uploaded audio exceeds 55 MB limit.")
+                    sr = 48000
+                    c = av.open(io.BytesIO(blob))
+                    try:
+                        if not c.streams.audio:
+                            raise ValueError("File contains no audio stream.")
+                        astream = c.streams.audio[0]
+                        resampler = av.AudioResampler(format="fltp", layout="stereo", rate=sr)
+                        chunks = []
+                        total_samps = 0
+                        max_samps = 120 * sr  # cap at 120 seconds
+                        for frame in c.decode(astream):
+                            for out_f in resampler.resample(frame):
+                                arr = out_f.to_ndarray()
+                                chunks.append(arr)
+                                total_samps += arr.shape[1]
+                            if total_samps >= max_samps:
+                                break
+                        for out_f in resampler.resample(None):
+                            chunks.append(out_f.to_ndarray())
+                    finally:
+                        c.close()
+                    if not chunks:
+                        raise ValueError("Audio decoded 0 samples.")
+                    stereo = np.concatenate(chunks, axis=1)[:, :120 * sr]  # [2, N]
+                    dur_s = round(stereo.shape[1] / float(sr), 2)
+                    pcm16 = np.clip(stereo.T * 32767.0, -32768, 32767).astype(np.int16)
+                    UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+                    dest = UPLOAD_ROOT / f"audio_{int(time.time())}_{secrets.token_hex(4)}.wav"
+                    wavfile.write(str(dest), sr, pcm16)
+                    self._send_json(200, {"path": str(dest), "duration_s": dur_s, "sample_rate": sr, "bytes": dest.stat().st_size})
+                except Exception as e:
+                    self._send_json(400, {"error": str(e)})
             elif path == "/generate":
                 try:
                     body.setdefault("engine", default_engine)
@@ -1427,7 +1539,7 @@ def make_handler(runtime: StudioRuntime, started_ts: float, lan_url: str, defaul
 
 def main():
     ap = argparse.ArgumentParser(description="Strata-DiT LAN Web Studio & Persistent Server")
-    ap.add_argument("--engine", choices=["h3", "wan22", "auto"], default="auto", help="Preload engine ('auto' = lazy on demand)")
+    ap.add_argument("--engine", choices=["h3", "s2v", "auto"], default="auto", help="Preload engine ('auto' = lazy on demand)")
     ap.add_argument("--gpu-plan", action="store_true", help="Print JSON VRAM pre-flight plan and exit (zero model load)")
     ap.add_argument("--mode", default="dense", help="Mode for --gpu-plan budget estimate")
     ap.add_argument("--dit-gpu", type=int, default=0)
@@ -1437,8 +1549,6 @@ def main():
     ap.add_argument("--token", default="", help="Access token (defaults to persistent random token in ~/.strata_dit_token)")
     ap.add_argument("--cache-size", type=int, default=32)
     ap.add_argument("--sdit-h3", default=str(SDIT_H3_DEFAULT))
-    ap.add_argument("--sdit-wan-high", default=str(SDIT_WAN_HI_DEFAULT))
-    ap.add_argument("--sdit-wan-low", default=str(SDIT_WAN_LO_DEFAULT))
     args = ap.parse_args()
 
     plan_eng = "h3" if args.engine == "auto" else args.engine
@@ -1452,7 +1562,7 @@ def main():
     started = time.perf_counter()
     preload = "none" if args.engine == "auto" else args.engine
     runtime = StudioRuntime(
-        Path(args.sdit_h3), Path(args.sdit_wan_high), Path(args.sdit_wan_low),
+        Path(args.sdit_h3),
         args.dit_gpu, args.peer_gpu, args.cache_size, preload_engine=preload,
     )
     lan_ip = get_lan_ip()

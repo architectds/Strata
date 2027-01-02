@@ -139,7 +139,9 @@ def pack_h3_nvfp4(base_path: Path, lora_path: Path | None, out_path: Path, devic
     baked_bf16_count = 0
 
     with safe_open(str(base_path), framework="pt", device="cpu") as f_base:
-        # 1) Global + token_refiner tensors (BF16 token_refiner always merges LoRA losslessly!)
+        # 1) Global + token_refiner tensors
+        # In residual mode, keep token_refiner base weights untouched & store lora_A/lora_B separately
+        # so toggling `use_lora=False` runs the 100% pure base model with zero leaked LoRA!
         global_keys = [k for k in all_keys if not k.startswith("blocks.") and not k.endswith(".comfy_quant")]
         for k in sorted(global_keys):
             t = f_base.get_tensor(k)
@@ -148,13 +150,20 @@ def pack_h3_nvfp4(base_path: Path, lora_path: Path | None, out_path: Path, devic
                 lp = find_lora(pfx)
                 if lp is not None:
                     la, lb, alpha = lp
-                    w_f32 = t.to(device=device, dtype=torch.float32)
-                    w_f32.addmm_(lb.to(device=device, dtype=torch.float32),
-                                 la.to(device=device, dtype=torch.float32),
-                                 beta=1.0, alpha=alpha)
-                    t = w_f32.to(t.dtype).cpu()
-                    del w_f32
-                    baked_bf16_count += 1
+                    if lora_mode == "bake":
+                        w_f32 = t.to(device=device, dtype=torch.float32)
+                        w_f32.addmm_(lb.to(device=device, dtype=torch.float32),
+                                     la.to(device=device, dtype=torch.float32),
+                                     beta=1.0, alpha=alpha)
+                        t = w_f32.to(t.dtype).cpu()
+                        del w_f32
+                        baked_bf16_count += 1
+                    elif lora_mode == "residual":
+                        la_bf = (la.float() * alpha).to(torch.bfloat16).contiguous()
+                        lb_bf = lb.to(torch.bfloat16).contiguous()
+                        slabs_tensors["global"].append((f"{pfx}.lora_A", "BF16", list(la_bf.shape), tensor_to_bytes(la_bf)))
+                        slabs_tensors["global"].append((f"{pfx}.lora_B", "BF16", list(lb_bf.shape), tensor_to_bytes(lb_bf)))
+                        residual_lora_count += 1
             slabs_tensors["global"].append((k, DTYPE_MAP[t.dtype], list(t.shape), tensor_to_bytes(t)))
 
         # 2) Per-block slabs

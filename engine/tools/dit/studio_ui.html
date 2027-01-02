@@ -238,11 +238,11 @@
     <div class="tabs">
       <button class="tab active" id="tabH3" onclick="selectEngine('h3')">
         <strong>MiniMax H3 · 768p + Audio</strong>
-        <span>24fps Stereo · ~13s/s Full Dense</span>
+        <span>24fps · Official v1.1_768p LoRA</span>
       </button>
-      <button class="tab" id="tabWan" onclick="selectEngine('wan22')">
-        <strong>LightWan 2.2 · 480p I2V</strong>
-        <span>16fps Video · ~4.8s/s Full Dense</span>
+      <button class="tab" id="tabS2V" onclick="selectEngine('s2v')">
+        <strong>Wan2.2-S2V-14B · Audio Lip-Sync</strong>
+        <span>16fps · 2-GPU FP8 · 5–60s Audio</span>
       </button>
     </div>
 
@@ -260,6 +260,17 @@
       </div>
     </div>
 
+    <div id="audioSection" style="display:none">
+      <label id="audioLabel">Driving Audio Track (required for Wan2.2-S2V-14B · WAV / MP3 / M4A / FLAC)</label>
+      <div class="dropzone" id="audioDropzone" onclick="document.getElementById('audioInput').click()">
+        <input type="file" id="audioInput" accept="audio/*" style="display:none" />
+        <button class="clear-img" id="clearAudioBtn" onclick="clearAudio(event)">Clear</button>
+        <div class="hint" id="audioHint">Drop a speech/vocal audio clip here or click to upload (up to 60s+)</div>
+        <div id="audioMeta" style="display:none; font-size:12px; color:var(--ok); margin-top:6px;"></div>
+        <audio id="audioPreview" controls style="display:none; width:100%; margin-top:8px; height:34px;"></audio>
+      </div>
+    </div>
+
     <label for="modeSelect">Attention & Acceleration Mode</label>
     <select id="modeSelect"></select>
 
@@ -269,7 +280,7 @@
         <select id="resSelect"></select>
       </div>
       <div>
-        <label for="segSelect">Auto Continuation (Long Video)</label>
+        <label for="segSelect" id="segLabel">Auto Continuation (Long Video)</label>
         <select id="segSelect">
           <option value="1" selected>1 Segment (~5s)</option>
           <option value="2">2 Segments (~10s, seamless chain)</option>
@@ -283,7 +294,7 @@
     <div class="grid3">
       <div>
         <label for="stepsInput">Steps</label>
-        <input type="number" id="stepsInput" min="2" max="20" value="8" />
+        <input type="number" id="stepsInput" min="2" max="40" value="8" />
       </div>
       <div>
         <label for="seedInput">Seed</label>
@@ -293,11 +304,15 @@
         </div>
       </div>
       <div id="loraWrap">
-        <label for="loraSelect">Turbo v4 LoRA</label>
-        <select id="loraSelect">
-          <option value="true" selected>Exact BF16</option>
-          <option value="false">Off</option>
+        <label for="loraSelect">Official v1.1_768p LoRA</label>
+        <select id="loraSelect" onchange="onH3LoraChange()">
+          <option value="true" selected>On (8-Step v1.1_768p)</option>
+          <option value="false">Off (20-Step Base)</option>
         </select>
+      </div>
+      <div id="cfgWrap" style="display:none">
+        <label for="cfgInput">CFG Scale</label>
+        <input type="number" id="cfgInput" min="1.0" max="10.0" step="0.5" value="4.5" />
       </div>
     </div>
 
@@ -367,30 +382,30 @@ const ENGINE_CFG = {
       { name: "⚔️ Anime Sword Duel", text: "High-budget anime action scene, two samurai clashing glowing katana blades atop a misty bamboo temple roof during a thunderstorm, dramatic lightning flashes, swirling cherry blossom petals and rain droplets in slow motion, sharp metallic sword rings and thunder." },
     ],
   },
-  wan22: {
+  s2v: {
     modes: [
-      { id: "sage3", label: "2-GPU Full Dense (Sage3 per_block_mean + Dual VAE · ~5.1s/s, Sharpest) ★" },
-      { id: "hybrid", label: "2-GPU Fast Hybrid (High Sage3 + Low Spark 20% · ~4.5s/s)" },
-      { id: "dense", label: "2-GPU INT8 Dense (Reference · ~5.5s/s)" },
-      { id: "spark20", label: "2-GPU Spark 20% (~4.1s/s)" },
-      { id: "spark15", label: "2-GPU Fast Spark 15% (~3.9s/s)" },
+      { id: "quality_20", label: "2-GPU Official 20-Step (CFG 4.5 + Sage3 · Best Lip-Sync) ★", steps: 20, cfg: 4.5 },
+      { id: "fast_8", label: "2-GPU Fast 8-Step (Lightx2v Distill LoRA + Sage3 · ~4x Faster)", steps: 8, cfg: 1.0 },
+      { id: "quality_int8", label: "2-GPU Official 20-Step (CFG 4.5 + INT8 Dense Reference)", steps: 20, cfg: 4.5 },
+      { id: "fast_int8", label: "2-GPU Fast 8-Step (Lightx2v Distill LoRA + INT8 Dense)", steps: 8, cfg: 1.0 },
     ],
     res: [
-      { label: "832×480 · 5.0s (81f, 16fps)", w: 832, h: 480, l: 81 },
-      { label: "832×480 · 3.0s (49f, Fast Preview)", w: 832, h: 480, l: 49 },
-      { label: "1024×576 · 5.0s (81f, 16fps HD)", w: 1024, h: 576, l: 81 },
+      { label: "832×480 · 4.8s/win (77f, 16fps Recommended)", w: 832, h: 480, l: 77 },
+      { label: "768×432 · 4.8s/win (77f, Fast Preview)", w: 768, h: 432, l: 77 },
+      { label: "1024×576 · 4.8s/win (77f, 16fps HD)", w: 1024, h: 576, l: 77 },
     ],
-    steps: 4,
+    steps: 20,
     presets: [
-      { name: "🗼 Coastal Lighthouse", text: "Slow cinematic camera pan across a sunlit coastal lighthouse above turquoise waves, soft clouds drifting across a clear morning sky, crisp photorealistic detail." },
-      { name: "🎮 Sci-Fi Hangar", text: "Smooth tracking camera gliding through a futuristic sci-fi starship hangar, volumetric sunbeams piercing steam vents, engineers walking beside a sleek titanium fighter craft." },
-      { name: "🌲 Misty Forest", text: "Gentle dolly shot moving forward through an ancient sunlit pine forest with golden light rays filtering through morning mist and swaying ferns." },
+      { name: "🎙️ Tokyo Vlog Talk", text: "A young Japanese woman in a grey sweatshirt smiling warmly and speaking naturally to the handheld camera while walking along a sunlit Tokyo downtown sidewalk, subtle natural head nods, expressive eyes, realistic lip movement synced to her voice, crisp daylight." },
+      { name: "🎬 Studio Host", text: "A friendly presenter speaking clearly and expressively directly to the camera with natural facial expressions, subtle hand gestures, warm studio key lighting, crisp photorealistic detail." },
+      { name: "🎤 Close-Up Singing", text: "Close-up cinematic portrait of a singer performing with rich emotional expression and natural lip sync, soft bokeh background lights, natural skin texture." },
     ],
   }
 };
 
 let currentEngine = "h3";
 let uploadedImagePath = null;
+let uploadedAudioPath = null;
 let lastCompletedJobId = null;
 let authToken = "";
 
@@ -441,18 +456,49 @@ async function apiFetch(url, opts) {
 function selectEngine(eng) {
   currentEngine = eng;
   document.getElementById("tabH3").classList.toggle("active", eng === "h3");
-  document.getElementById("tabWan").classList.toggle("active", eng === "wan22");
+  document.getElementById("tabS2V").classList.toggle("active", eng === "s2v");
   const cfg = ENGINE_CFG[eng];
   const mSel = document.getElementById("modeSelect");
   mSel.innerHTML = cfg.modes.map(m => `<option value="${m.id}">${m.label}</option>`).join("");
+  mSel.onchange = () => {
+    if (currentEngine === "s2v") {
+      const m = ENGINE_CFG.s2v.modes.find(x => x.id === mSel.value);
+      if (m) {
+        document.getElementById("stepsInput").value = m.steps;
+        document.getElementById("cfgInput").value = m.cfg;
+      }
+    }
+  };
   const rSel = document.getElementById("resSelect");
   rSel.innerHTML = cfg.res.map((r, i) => `<option value="${i}">${r.label}</option>`).join("");
   document.getElementById("stepsInput").value = cfg.steps;
   document.getElementById("loraWrap").style.display = eng === "h3" ? "block" : "none";
+  document.getElementById("cfgWrap").style.display = eng === "s2v" ? "block" : "none";
+  document.getElementById("audioSection").style.display = eng === "s2v" ? "block" : "none";
   document.getElementById("imageSection").style.display = "block";
   document.getElementById("imageLabel").textContent = eng === "h3"
     ? "Optional First Frame Image (H3 FL2VA I2V — leave blank for Text-to-Video+Audio)"
-    : "First Frame Image (drop your image for Wan 2.2 I2V, or leave blank for built-in ocean test frame)";
+    : "Reference / First Frame Portrait Image (recommended for Wan2.2-S2V-14B)";
+  const segSel = document.getElementById("segSelect");
+  if (eng === "s2v") {
+    document.getElementById("segLabel").textContent = "Duration / Audio Windows";
+    segSel.innerHTML = `
+      <option value="0" selected>Auto-Match Full Audio Length (up to 60s+)</option>
+      <option value="1">1 Window (~4.8s preview)</option>
+      <option value="2">2 Windows (~9.6s)</option>
+      <option value="4">4 Windows (~19.2s)</option>
+      <option value="8">8 Windows (~38.5s)</option>
+    `;
+  } else {
+    document.getElementById("segLabel").textContent = "Auto Continuation (Long Video)";
+    segSel.innerHTML = `
+      <option value="1" selected>1 Segment (~5s)</option>
+      <option value="2">2 Segments (~10s, seamless chain)</option>
+      <option value="3">3 Segments (~15s, seamless chain)</option>
+      <option value="4">4 Segments (~20s, seamless chain)</option>
+      <option value="6">6 Segments (~30s, seamless chain)</option>
+    `;
+  }
   const pBar = document.getElementById("presetBar");
   pBar.innerHTML = cfg.presets.map((p, idx) =>
     `<button class="chip" type="button" onclick="applyPreset(${idx})">${p.name}</button>`
@@ -460,6 +506,12 @@ function selectEngine(eng) {
   if (!document.getElementById("prompt").value.trim()) {
     document.getElementById("prompt").value = cfg.presets[0].text;
   }
+}
+
+function onH3LoraChange() {
+  if (currentEngine !== "h3") return;
+  const on = document.getElementById("loraSelect").value === "true";
+  document.getElementById("stepsInput").value = on ? 8 : 20;
 }
 
 function applyPreset(idx) {
@@ -512,24 +564,85 @@ document.getElementById("fileInput").addEventListener("change", e => {
   if (e.target.files && e.target.files[0]) uploadFile(e.target.files[0]);
 });
 
+function clearAudio(ev) {
+  ev.stopPropagation();
+  uploadedAudioPath = null;
+  document.getElementById("audioPreview").style.display = "none";
+  document.getElementById("audioMeta").style.display = "none";
+  document.getElementById("clearAudioBtn").style.display = "none";
+  document.getElementById("audioHint").style.display = "block";
+  document.getElementById("audioInput").value = "";
+}
+
+async function uploadAudioFile(file) {
+  if (!file) return;
+  const errBox = document.getElementById("errBox");
+  errBox.style.display = "none";
+  document.getElementById("audioHint").textContent = `Uploading & decoding ${file.name}...`;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const dataUrl = reader.result;
+    const res = await apiFetch("/api/upload_audio", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filename: file.name, data_url: dataUrl })
+    });
+    const j = await res.json();
+    if (res.ok && j.path) {
+      uploadedAudioPath = j.path;
+      const aud = document.getElementById("audioPreview");
+      aud.src = dataUrl; aud.style.display = "block";
+      const meta = document.getElementById("audioMeta");
+      meta.textContent = `✓ ${file.name} · ${j.duration_s}s (${Math.round(j.sample_rate/1000)} kHz stereo)`;
+      meta.style.display = "block";
+      document.getElementById("audioHint").style.display = "none";
+      document.getElementById("clearAudioBtn").style.display = "block";
+    } else {
+      document.getElementById("audioHint").textContent = "Drop a speech/vocal audio clip here or click to upload (up to 60s+)";
+      errBox.textContent = j.error || "Audio upload failed";
+      errBox.style.display = "block";
+    }
+  };
+  reader.readAsDataURL(file);
+}
+
+const adz = document.getElementById("audioDropzone");
+adz.addEventListener("dragover", e => { e.preventDefault(); adz.classList.add("drag"); });
+adz.addEventListener("dragleave", () => adz.classList.remove("drag"));
+adz.addEventListener("drop", e => {
+  e.preventDefault(); adz.classList.remove("drag");
+  if (e.dataTransfer.files && e.dataTransfer.files[0]) uploadAudioFile(e.dataTransfer.files[0]);
+});
+document.getElementById("audioInput").addEventListener("change", e => {
+  if (e.target.files && e.target.files[0]) uploadAudioFile(e.target.files[0]);
+});
+
 async function startGenerate() {
   const errBox = document.getElementById("errBox");
   errBox.style.display = "none";
   const cfg = ENGINE_CFG[currentEngine];
   const r = cfg.res[parseInt(document.getElementById("resSelect").value, 10) || 0];
+  const segVal = parseInt(document.getElementById("segSelect").value, 10);
   const payload = {
     engine: currentEngine,
     mode: document.getElementById("modeSelect").value,
     prompt: document.getElementById("prompt").value.trim(),
     width: r.w, height: r.h, length: r.l,
-    segments: parseInt(document.getElementById("segSelect").value, 10) || 1,
+    segments: isNaN(segVal) ? (currentEngine === "s2v" ? 0 : 1) : segVal,
     steps: parseInt(document.getElementById("stepsInput").value, 10) || cfg.steps,
     seed: parseInt(document.getElementById("seedInput").value, 10) || 42,
     use_lora: document.getElementById("loraSelect").value === "true",
+    cfg: parseFloat(document.getElementById("cfgInput").value) || 4.5,
     first_frame_path: uploadedImagePath,
+    audio_path: uploadedAudioPath,
   };
   if (!payload.prompt) {
     errBox.textContent = "Please enter a prompt first.";
+    errBox.style.display = "block";
+    return;
+  }
+  if (currentEngine === "s2v" && !payload.audio_path) {
+    errBox.textContent = "Wan2.2-S2V-14B requires an uploaded audio file (WAV / MP3 / M4A).";
     errBox.style.display = "block";
     return;
   }

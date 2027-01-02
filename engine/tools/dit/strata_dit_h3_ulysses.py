@@ -403,13 +403,18 @@ class DualGpuUlyssesH3:
             rot = rope.shape[-3] * 2
             t_acc = {"qkv": 0.0, "attn_pipe": 0.0, "out_wait": 0.0, "mlp": 0.0}
 
+            m.reset_lora_pipeline()
+            if m.use_lora:
+                m.prefetch_lora(0)
+
             for bi in range(self.num_blocks):
                 b = m.blocks[bi]
                 t0 = time.perf_counter()
                 with torch.cuda.stream(comp_s):
+                    cur_lora = m.get_block_lora(bi, compute_stream=comp_s)
                     shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = m.adaln_mod(b, t_emb)
                     h = m.norm_mod(x, b["norm1.weight"], b["norm1_f32"], shift_msa, scale_msa, lsegs)
-                    qkv = m.nvfp4_linear(h, b, "attn.qkv_proj", bi, step_idx)
+                    qkv = m.nvfp4_linear(h, b, "attn.qkv_proj", bi, step_idx, cur_lora)
                     del h
                     q, k, v = qkv.split(m.inner, dim=-1)
                     q = q.view(1, s_loc, m.heads, d)
@@ -528,28 +533,47 @@ class DualGpuUlyssesH3:
                 bar_block_end.wait()
                 t_acc["out_wait"] += time.perf_counter() - t2
 
-                # Out projection + SwiGLU MLP on local S/2 tokens (2x faster & half scratch!)
+                # Out projection + 2-Chunk SwiGLU MLP on local S/2 tokens
+                # PCIe is 100% IDLE during MLP -> prefetch next block's 37.4 MB LoRA with ZERO comm contention!
+                if m.use_lora and bi + 1 < self.num_blocks:
+                    m.prefetch_lora(bi + 1)
                 t3 = time.perf_counter()
                 with torch.cuda.stream(comp_s):
                     del qh, kh, vh
                     attn_flat = attn_local.transpose(0, 1).contiguous().view(s_loc, m.inner)
                     del attn_local
-                    proj_out = m.nvfp4_linear(attn_flat, b, "attn.out_proj", bi, step_idx)
+                    proj_out = m.nvfp4_linear(attn_flat, b, "attn.out_proj", bi, step_idx, cur_lora)
                     del attn_flat
                     x = m.mod_gate(x, gate_msa, proj_out, lsegs)
                     del proj_out
 
                     h = m.norm_mod(x, b["norm2.weight"], b["norm2_f32"], shift_mlp, scale_mlp, lsegs)
-                    # Single-chunk MLP on 2-GPU S_loc=18,880: halves NVFP4 + LoRA kernel launches!
-                    fc1 = m.nvfp4_linear(h, b, "mlp.fc1", bi, step_idx)
-                    del h
-                    a, g = fc1.chunk(2, dim=-1)
-                    act = F.silu(a).mul_(g)
-                    del fc1, a, g
-                    mlp_out = m.nvfp4_linear(act, b, "mlp.fc2", bi, step_idx)
-                    del act
-                    x = m.mod_gate(x, gate_mlp, mlp_out, lsegs)
-                    del mlp_out
+                    if s_loc <= 12000:
+                        fc1 = m.nvfp4_linear(h, b, "mlp.fc1", bi, step_idx, cur_lora)
+                        del h
+                        a, g = fc1.chunk(2, dim=-1)
+                        act = F.silu(a).mul_(g)
+                        del fc1, a, g
+                        mlp_out = m.nvfp4_linear(act, b, "mlp.fc2", bi, step_idx, cur_lora)
+                        del act
+                        x = m.mod_gate(x, gate_mlp, mlp_out, lsegs)
+                        del mlp_out
+                    else:
+                        mid = (((s_loc + 1) // 2) + 15) // 16 * 16
+                        for start, stop in ((0, mid), (mid, s_loc)):
+                            fc1 = m.nvfp4_linear(h[start:stop], b, "mlp.fc1", bi, step_idx, cur_lora)
+                            a, g = fc1.chunk(2, dim=-1)
+                            act = F.silu(a).mul_(g)
+                            del fc1, a, g
+                            mlp_part = m.nvfp4_linear(act, b, "mlp.fc2", bi, step_idx, cur_lora)
+                            del act
+                            for sa, sb, row in lsegs:
+                                la, lb = max(sa, start), min(sb, stop)
+                                if la < lb:
+                                    x[la:lb].addcmul_(mlp_part[la - start:lb - start], gate_mlp[row].to(x.dtype))
+                            del mlp_part
+                        del h
+                    m.release_block_lora(bi, compute_stream=comp_s)
                 if profile:
                     comp_s.synchronize()
                     t_acc["mlp"] += time.perf_counter() - t3
