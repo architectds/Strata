@@ -478,7 +478,7 @@ function selectEngine(eng) {
   document.getElementById("imageSection").style.display = "block";
   document.getElementById("imageLabel").textContent = eng === "h3"
     ? "Optional First Frame Image (H3 FL2VA I2V — leave blank for Text-to-Video+Audio)"
-    : "Reference / First Frame Portrait Image (recommended for Wan2.2-S2V-14B)";
+    : "Reference / First Frame Portrait Image (required for Wan2.2-S2V-14B)";
   const segSel = document.getElementById("segSelect");
   if (eng === "s2v") {
     document.getElementById("segLabel").textContent = "Duration / Audio Windows";
@@ -638,6 +638,11 @@ async function startGenerate() {
   };
   if (!payload.prompt) {
     errBox.textContent = "Please enter a prompt first.";
+    errBox.style.display = "block";
+    return;
+  }
+  if (currentEngine === "s2v" && !payload.first_frame_path) {
+    errBox.textContent = "Wan2.2-S2V-14B requires a reference/first-frame image.";
     errBox.style.display = "block";
     return;
   }

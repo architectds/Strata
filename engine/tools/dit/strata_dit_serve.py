@@ -310,7 +310,7 @@ def _encode_h3_prompt_subprocess(prompt: str, width: int, height: int, length: i
 
     script = (
         "import json, sys, numpy as np\n"
-        "from PIL import Image\n"
+        "from PIL import Image, ImageOps\n"
         "cfg = json.load(open(sys.argv[1], 'r', encoding='utf-8'))\n"
         "sys.path.insert(0, cfg['this_dir'])\n"
         "from bench_baseline import boot_comfy\n"
@@ -319,7 +319,7 @@ def _encode_h3_prompt_subprocess(prompt: str, width: int, height: int, length: i
         "from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageToVideo\n"
         "ff_tensor = None\n"
         "if cfg['first_frame_path']:\n"
-        "    im = Image.open(cfg['first_frame_path']).convert('RGB')\n"
+        "    im = ImageOps.exif_transpose(Image.open(cfg['first_frame_path'])).convert('RGB')\n"
         "    ff_tensor = torch.from_numpy(np.array(im, dtype=np.float32) / 255.0).unsqueeze(0)\n"
         "with torch.inference_mode():\n"
         "    clip = nodes.CLIPLoader().load_clip('qwen3vl_32b_minimax_h3-w4a8_convrot.safetensors', type='minimax', device='default')[0]\n"
@@ -981,6 +981,8 @@ class StudioRuntime:
             raise ValueError("Prompt must not be empty.")
         neg_prompt = str(req.get("negative_prompt", DEFAULT_S2V_NEG))[:2000]
         first_frame_path = _validate_uploaded_image(req.get("first_frame_path"))
+        if not first_frame_path:
+            raise ValueError("Wan2.2-S2V-14B requires a reference/first-frame image (upload via /api/upload).")
         audio_path = _validate_uploaded_audio(req.get("audio_path"))
         if not audio_path:
             raise ValueError("Wan2.2-S2V-14B requires an uploaded audio file (WAV/MP3/M4A via /api/upload_audio).")
@@ -1044,13 +1046,16 @@ class StudioRuntime:
             torch.cuda.empty_cache()
         total_te_s += time.perf_counter() - t_aud0
 
-        # 5. Prepare Reference Image tensor [1, H, W, 3]
-        if first_frame_path and Path(first_frame_path).exists():
-            im = Image.open(first_frame_path).convert("RGB").resize((width, height), Image.LANCZOS)
-            ref_img = torch.from_numpy(np.array(im, dtype=np.float32) / 255.0).unsqueeze(0)
-        else:
-            from bench_baseline import make_test_image
-            ref_img = make_test_image(width, height)
+        # 5. Prepare Reference Image tensor [1, H, W, 3] with EXIF orientation fix & aspect-ratio-preserving center crop
+        from PIL import ImageOps
+        with Image.open(first_frame_path) as raw_im:
+            im = ImageOps.fit(
+                ImageOps.exif_transpose(raw_im).convert("RGB"),
+                (width, height),
+                method=Image.LANCZOS,
+                centering=(0.5, 0.5),
+            )
+        ref_img = torch.from_numpy(np.array(im, dtype=np.float32) / 255.0).unsqueeze(0)
 
         from comfy.extra_samplers.uni_pc import sample_unipc
 
@@ -1468,16 +1473,16 @@ def make_handler(runtime: StudioRuntime, started_ts: float, lan_url: str, defaul
                 self._send_json(202 if ok else 409, res)
             elif path == "/api/upload":
                 try:
-                    from PIL import Image
+                    from PIL import Image, ImageOps
                     data_url = str(body.get("data_url", ""))
                     if "," in data_url:
                         data_url = data_url.split(",", 1)[1]
                     blob = base64.b64decode(data_url, validate=True)
                     if len(blob) > 25 * 1024 * 1024:
                         raise ValueError("Uploaded image exceeds 25 MB limit.")
-                    # Verify real image & re-encode cleanly as PNG (strips any embedded payloads)
+                    # Verify real image, apply EXIF orientation (mobile photos!), & re-encode cleanly as PNG
                     with Image.open(io.BytesIO(blob)) as im:
-                        rgb = im.convert("RGB")
+                        rgb = ImageOps.exif_transpose(im).convert("RGB")
                         UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
                         dest = UPLOAD_ROOT / f"upload_{int(time.time())}_{secrets.token_hex(4)}.png"
                         rgb.save(dest, format="PNG")

@@ -128,8 +128,9 @@ def decode_wan_dual_vae(v_lat, vae_mods, target_length: int):
 
 
 def _write_mp4_s2v_once(arr: np.ndarray, out_path: Path, fps_int: int, codec: str, audio: dict | None):
-    """Write spec-compliant BT.709 faststart MP4 with optional stereo AAC audio."""
+    """Write spec-compliant true BT.709 faststart MP4 with optional stereo AAC audio."""
     import av
+    from av.video.reformatter import Colorspace, ColorRange
 
     container = av.open(str(out_path), mode="w", options={"movflags": "faststart"})
     try:
@@ -165,7 +166,11 @@ def _write_mp4_s2v_once(arr: np.ndarray, out_path: Path, fps_int: int, codec: st
             astream.time_base = Fraction(1, sr)
 
         for fi, frame in enumerate(arr):
-            vf = av.VideoFrame.from_ndarray(frame, format="rgb24")
+            vf = av.VideoFrame.from_ndarray(frame, format="rgb24").reformat(
+                format="yuv420p",
+                dst_colorspace=Colorspace.ITU709,
+                dst_color_range=ColorRange.MPEG,
+            )
             vf.pts = fi
             vf.time_base = v_tb
             for pkt in vstream.encode(vf):

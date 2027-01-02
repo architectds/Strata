@@ -160,9 +160,10 @@ class SditSlab:
 
 
 def _write_mp4_av_once(arr, out_path: Path, fps_int: int, codec: str, audio=None):
-    """Encode RGB24 frames (+ optional stereo audio) into a fresh MP4 container with explicit BT.709 color tags."""
+    """Encode RGB24 frames (+ optional stereo audio) into a fresh MP4 container with true BT.709 YUV matrix."""
     import numpy as np
     import av
+    from av.video.reformatter import Colorspace, ColorRange
 
     container = av.open(str(out_path), mode="w", options={"movflags": "faststart"})
     try:
@@ -198,7 +199,11 @@ def _write_mp4_av_once(arr, out_path: Path, fps_int: int, codec: str, audio=None
             astream.time_base = a_tb
 
         for fi, frame in enumerate(arr):
-            vf = av.VideoFrame.from_ndarray(frame, format="rgb24")
+            vf = av.VideoFrame.from_ndarray(frame, format="rgb24").reformat(
+                format="yuv420p",
+                dst_colorspace=Colorspace.ITU709,
+                dst_color_range=ColorRange.MPEG,
+            )
             vf.pts = fi
             vf.time_base = v_tb
             for pkt in vstream.encode(vf):
