@@ -985,29 +985,29 @@ class StudioRuntime:
         if not audio_path:
             raise ValueError("Wan2.2-S2V-14B requires an uploaded audio file (WAV/MP3/M4A via /api/upload_audio).")
 
-        mode = req.get("mode", "quality_20")
-        use_distill = mode in ("fast_8", "fast_int8")
+        mode = req.get("mode", "fast_4")
+        use_distill = mode in ("fast_4", "fast_8", "fast_int8")
         attn_mode = "dense" if mode in ("quality_int8", "fast_int8") else "sage3"
         base_seed = int(req.get("seed", 42))
-        default_steps = 8 if use_distill else 20
-        default_cfg = 1.0 if use_distill else 4.5
+        default_steps = 4 if use_distill else 20
+        default_cfg = 1.0 if use_distill else 6.0
         steps = max(4, min(40, int(req.get("steps", default_steps))))
         cfg = max(1.0, min(10.0, float(req.get("cfg", default_cfg))))
         width = max(256, min(1280, (int(req.get("width", 832)) // 16) * 16))
         height = max(256, min(720, (int(req.get("height", 480)) // 16) * 16))
-        # Official WanSoundImageToVideo window size: 77 frames (~4.81s @ 16fps -> 20 latent frames)
+        # Official WanSoundImageToVideo window size: 77 -> 20 latent frames = 80 audio frames (5.0s @ 16fps)
         win_len = ((max(29, min(97, int(req.get("length", 77)))) - 1) // 4) * 4 + 1
+        win_audio_frames = (((win_len - 1) // 4) + 1) * 4  # exact batch_frames = 80 for win_len=77
         decode_vae = bool(req.get("decode_vae", True))
 
-        # 1. Decode uploaded audio & determine window count (auto-match full audio length up to 14 windows ~67s!)
+        # 1. Decode uploaded audio & determine window count (auto-match full audio length up to 14 windows ~70s!)
         orig_audio = load_audio_file(audio_path, target_sr=48000)
         aud_dur_s = float(orig_audio["waveform"].shape[-1]) / float(orig_audio["sample_rate"])
         req_segments = int(req.get("segments", 0))
         if req_segments > 0:
             n_windows = max(1, min(14, req_segments))
         else:
-            # 1 window produces ((win_len - 1)//4 + 1)*4 = win_len + 3 frames of audio coverage (~4.8-5.0s)
-            n_windows = max(1, min(14, math.ceil((aud_dur_s * 16.0) / float(win_len))))
+            n_windows = max(1, min(14, math.ceil((aud_dur_s * 16.0) / float(win_audio_frames))))
         seg_prompts = _split_storyboard_prompts(raw_prompt, n_windows)
 
         # 2. Pre-encode any uncached UMT5 prompts on CLEAN GPU 1 (releases GPU 1 first to avoid WDDM OOM!)
@@ -1052,14 +1052,17 @@ class StudioRuntime:
             from bench_baseline import make_test_image
             ref_img = make_test_image(width, height)
 
+        from comfy.extra_samplers.uni_pc import sample_unipc
+
         lat_fmt = comfy.latent_formats.Wan21()
         ms = comfy.model_sampling.ModelSamplingDiscreteFlow()
-        ms.set_parameters(shift=5.0, multiplier=1000)
+        # Official ComfyUI Wan2.2-S2V template: ModelSamplingSD3(shift=8.0) + uni_pc/simple!
+        ms.set_parameters(shift=8.0, multiplier=1000)
         sigmas_cpu = comfy.samplers.simple_scheduler(ms, steps)
 
         all_step_times = []
         p0 = p1 = 0.0
-        all_imgs = None
+        win_latents = []
         prev_motion_lat = None
         frame_offset = 0
 
@@ -1067,8 +1070,8 @@ class StudioRuntime:
             seg_prompt = seg_prompts[win_i]
             seg_seed = base_seed + win_i
             seg_prefix = f"[Win {win_i+1}/{n_windows}] " if n_windows > 1 else ""
-            seg_base_pct = int(90 * win_i / n_windows) + 6
-            seg_span_pct = int(90 / n_windows)
+            seg_base_pct = int(86 * win_i / n_windows) + 6
+            seg_span_pct = int(86 / n_windows)
 
             tk = hashlib.sha256(json.dumps({"e": "s2v_txt", "p": seg_prompt, "n": neg_prompt}, sort_keys=True).encode()).hexdigest()[:24]
             last_cache_key = tk
@@ -1104,26 +1107,27 @@ class StudioRuntime:
             torch.cuda.set_device(self.dit_gpu)
             torch.cuda.reset_peak_memory_stats(self.dit_gpu)
             torch.cuda.reset_peak_memory_stats(self.peer_gpu)
-            self._set_job(stage=f"{seg_prefix}S2V DiT (0/{steps})", progress_pct=seg_base_pct, detail=f"{mode} · cfg={cfg} · {width}×{height}")
+            self._set_job(stage=f"{seg_prefix}S2V uni_pc (0/{steps})", progress_pct=seg_base_pct, detail=f"{mode} · shift=8 · cfg={cfg} · {width}×{height}")
 
             with torch.inference_mode():
                 noise = comfy.sample.prepare_noise(torch.zeros(empty_shape), seg_seed)
-                x = (noise * sigmas_cpu[0]).to(s2v.dev0, dtype=torch.float32)
+                sigmas_dev = sigmas_cpu.to(s2v.dev0, dtype=torch.float32)
+                x0 = (noise * sigmas_cpu[0]).to(s2v.dev0, dtype=torch.float32)
                 step_times = []
-                t_dit0 = time.perf_counter()
-                for i in range(steps):
+                step_idx = [0]
+
+                def _s2v_denoiser(x_cur, sigma_tensor, **_kw):
                     t_s0 = time.perf_counter()
-                    sigma = float(sigmas_cpu[i])
-                    sigma_next = float(sigmas_cpu[i + 1])
-                    t_val = sigma * 1000.0
+                    sv = float(sigma_tensor.flatten()[0])
+                    t_val = sv * 1000.0
                     v_pos = s2v.forward_step(
-                        x, t_val, ctx_pos,
+                        x_cur, t_val, ctx_pos,
                         audio_embed=ae_pos, reference_latent=ref_lat,
                         control_video=ctrl_vid, reference_motion=ref_motion,
                     )
                     if cfg > 1.01:
                         v_neg = s2v.forward_step(
-                            x, t_val, ctx_neg,
+                            x_cur, t_val, ctx_neg,
                             audio_embed=ae_neg, reference_latent=ref_lat,
                             control_video=ctrl_vid, reference_motion=ref_motion,
                         )
@@ -1132,53 +1136,59 @@ class StudioRuntime:
                     else:
                         v_pred = v_pos
                     del v_pos
-                    x = x + (sigma_next - sigma) * v_pred
+                    # CONST flow denoised = x - sigma * v_pred (matches ComfyUI ModelSamplingDiscreteFlow!)
+                    denoised = x_cur - sv * v_pred
                     del v_pred
                     torch.cuda.synchronize(s2v.dev0)
                     dt = round(time.perf_counter() - t_s0, 3)
                     step_times.append(dt)
-                    rem_steps = (steps - i - 1) + (n_windows - win_i - 1) * steps
+                    step_idx[0] += 1
+                    done = step_idx[0]
+                    rem_steps = max(0, steps - done) + (n_windows - win_i - 1) * steps
                     self._set_job(
-                        stage=f"{seg_prefix}S2V Step {i+1}/{steps} ({dt:.2f} s/it)",
-                        progress_pct=min(95, seg_base_pct + int(seg_span_pct * 0.85 * (i + 1) / max(1, steps))),
-                        detail=f"2-GPU Pipeline FP8 · ETA ~{dt * rem_steps + (n_windows - win_i) * 4.5:.0f}s",
+                        stage=f"{seg_prefix}S2V Step {done}/{steps} ({dt:.2f} s/it)",
+                        progress_pct=min(92, seg_base_pct + int(seg_span_pct * done / max(1, steps))),
+                        detail=f"2-GPU FP8 uni_pc · ETA ~{dt * rem_steps + 5.0:.0f}s",
                     )
+                    return denoised
+
+                t_dit0 = time.perf_counter()
+                x_out = sample_unipc(_s2v_denoiser, x0, sigmas_dev, extra_args={}, disable=True)
+                torch.cuda.synchronize(s2v.dev0)
                 total_dit_s += time.perf_counter() - t_dit0
                 all_step_times.extend(step_times)
-                v_lat = lat_fmt.process_out(x).float().cpu()
+                v_lat = lat_fmt.process_out(x_out).float().cpu()
 
             p0 = max(p0, round(torch.cuda.max_memory_allocated(self.dit_gpu) / (1024 ** 3), 2))
             p1 = max(p1, round(torch.cuda.max_memory_allocated(self.peer_gpu) / (1024 ** 3), 2))
-            del x, noise, ctx_pos, ctx_neg, ae_pos, ae_neg, ref_lat, ctrl_vid, ref_motion
+            del x0, x_out, noise, sigmas_dev, ctx_pos, ctx_neg, ae_pos, ae_neg, ref_lat, ctrl_vid, ref_motion
             for g in (self.dit_gpu, self.peer_gpu):
                 with torch.cuda.device(g):
                     torch.cuda.empty_cache()
 
-            # Feed this window's latent tail directly into the next window's FramePackMotioner!
-            prev_motion_lat = v_lat if prev_motion_lat is None else torch.cat([prev_motion_lat, v_lat], dim=2)[:, :, -19:]
+            win_latents.append(v_lat)
+            # Feed accumulated latent chain tail into next window's FramePackMotioner (exact ComfyUI Extend!)
+            prev_motion_lat = torch.cat(win_latents, dim=2)[:, :, -19:]
 
-            if decode_vae:
-                self._set_job(stage=f"{seg_prefix}Dual-GPU Parallel VAE Decode...", progress_pct=min(96, seg_base_pct + int(seg_span_pct * 0.94)))
-                tv0 = time.perf_counter()
-                seg_imgs = decode_wan_dual_vae(v_lat, self._s2v_vaes, win_len)
-                total_vae_s += time.perf_counter() - tv0
-                for g in (self.dit_gpu, self.peer_gpu):
-                    with torch.cuda.device(g):
-                        torch.cuda.empty_cache()
-                if all_imgs is None:
-                    all_imgs = seg_imgs
-                else:
-                    # Gentle per-RGB exposure continuity calibration across S2V windows
-                    ref_f = all_imgs[-1:].float()
-                    cur_f = seg_imgs[:1].float()
-                    ref_m = ref_f.mean(dim=(0, 1, 2), keepdim=True)
-                    cur_m = cur_f.mean(dim=(0, 1, 2), keepdim=True)
-                    ref_s = ref_f.std(dim=(0, 1, 2), keepdim=True).clamp(min=1e-4)
-                    cur_s = cur_f.std(dim=(0, 1, 2), keepdim=True).clamp(min=1e-4)
-                    gain = (ref_s / cur_s).clamp(0.92, 1.08)
-                    bias = (ref_m - cur_m * gain).clamp(-0.04, 0.04)
-                    seg_adj = (seg_imgs.float() * gain + bias).clamp(0.0, 1.0).to(all_imgs.dtype)
-                    all_imgs = torch.cat([all_imgs, seg_adj], dim=0)
+        # Official ComfyUI Wan2.2-S2V decode sequence (video_wan2_2_14B_s2v.json Nodes 94->95->80->96):
+        #   1) Concatenate ALL windows in latent space (`LatentConcat`)
+        #   2) Prepend latent frame 0 (`LatentCut(0,1)` + `LatentConcat`) so EVERY latent decodes as 4 frames!
+        #   3) Decode ONE continuous causal VAE pass across both GPUs (eliminates window seam jump & color shift!)
+        #   4) Drop first 3 warm-up frames (`ImageFromBatch(batch_index=3)` -> `imgs[3:]`)!
+        all_imgs = None
+        if decode_vae and win_latents:
+            self._set_job(stage="Dual-GPU Continuous Causal VAE Decode...", progress_pct=94, detail=f"{n_windows} window(s) concatenated")
+            all_lat = torch.cat(win_latents, dim=2)
+            all_lat_pad = torch.cat([all_lat[:, :, :1], all_lat], dim=2)
+            raw_frames = 4 * (all_lat_pad.shape[2] - 1) + 1
+            tv0 = time.perf_counter()
+            decoded_imgs = decode_wan_dual_vae(all_lat_pad, self._s2v_vaes, raw_frames)
+            total_vae_s = time.perf_counter() - tv0
+            all_imgs = decoded_imgs[3:]  # exact ComfyUI ImageFromBatch(batch_index=3)
+            del decoded_imgs, all_lat, all_lat_pad, win_latents
+            for g in (self.dit_gpu, self.peer_gpu):
+                with torch.cuda.device(g):
+                    torch.cuda.empty_cache()
 
         out_mp4 = None
         media_url = None

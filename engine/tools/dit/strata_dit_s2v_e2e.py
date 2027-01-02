@@ -32,7 +32,7 @@ import numpy as np
 COMFY_ROOT = Path(r"D:\ai\ComfyUI\ComfyUI")
 S2V_MODEL_NAME = "wan2.2_s2v_14B_fp8_scaled.safetensors"
 S2V_AUDIO_ENC_NAME = "wav2vec2_large_english_fp16.safetensors"
-S2V_DISTILL_LORA_NAME = "lightx2v_T2V_14B_cfg_step_distill_v2_lora_rank64_bf16.safetensors"
+S2V_DISTILL_LORA_NAME = "wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors"
 WAN_VAE_NAME = "wan_2.1_vae.safetensors"
 
 
@@ -63,7 +63,12 @@ def load_audio_file(audio_path: str | Path, target_sr: int | None = None) -> dic
 
 
 def decode_wan_dual_vae(v_lat, vae_mods, target_length: int):
-    """High-PSNR Dual-GPU Temporal-Tile Wan 2.1 causal VAE decode (lov=4 -> 54.2 dB overall)."""
+    """High-PSNR Dual-GPU Causal Wan 2.1 VAE decode supporting arbitrary multi-window concatenated latents.
+
+    Splits any `T_lat` (e.g. 21..241+ latents for 5s..60s+ S2V videos) into balanced causal chunks
+    with `lov=4` latent frames of left warm-up overlap (+11.3 dB seam PSNR) and executes chunks
+    across GPU 0 & GPU 1 in parallel (prevents OOM on long videos and eliminates window seams!).
+    """
     import torch
 
     def _dec_w(slot_i: int, chunk):
@@ -74,7 +79,10 @@ def decode_wan_dual_vae(v_lat, vae_mods, target_length: int):
             torch.cuda.synchronize(g_i)
             if ow.ndim == 5:
                 ow = ow.reshape(-1, *ow.shape[-3:])
-            return ow.cpu()
+            out_cpu = ow.cpu()
+            del ow
+            torch.cuda.empty_cache()
+            return out_cpu
 
     T_lat = int(v_lat.shape[2])
     if T_lat < 13 or len(vae_mods) < 2:
@@ -82,22 +90,41 @@ def decode_wan_dual_vae(v_lat, vae_mods, target_length: int):
         return imgs[:target_length]
 
     lov = 4
-    mid_t = (T_lat + lov) // 2
-    c0 = v_lat[:, :, :mid_t]
-    c1 = v_lat[:, :, mid_t - lov:]
-    with concurrent.futures.ThreadPoolExecutor(2) as ex:
-        f0 = ex.submit(_dec_w, 0, c0)
-        f1 = ex.submit(_dec_w, 1, c1)
-        o0, o1 = f0.result(), f1.result()
+    # Choose number of chunks so each chunk is <= 18 latents (fast & low VRAM even on 60s chains!)
+    n_chunks = max(2, math.ceil(T_lat / 16))
+    # Partition [0, T_lat) into n_chunks nearly-equal spans
+    bounds = [int(round(i * T_lat / n_chunks)) for i in range(n_chunks + 1)]
+    spans = [(bounds[i], bounds[i + 1]) for i in range(n_chunks) if bounds[i + 1] > bounds[i]]
 
-    need1 = target_length - len(o0)
+    # Decode chunks in pairs across GPU 0 and GPU 1
+    decoded = [None] * len(spans)
+    for base in range(0, len(spans), 2):
+        batch = list(range(base, min(base + 2, len(spans))))
+        with concurrent.futures.ThreadPoolExecutor(len(batch)) as ex:
+            futs = {}
+            for slot_i, idx in enumerate(batch):
+                s_i, e_i = spans[idx]
+                c_start = 0 if idx == 0 else max(0, s_i - lov)
+                futs[idx] = ex.submit(_dec_w, slot_i % len(vae_mods), v_lat[:, :, c_start:e_i])
+            for idx, fut in futs.items():
+                decoded[idx] = fut.result()
+
+    # Stitch causally: chunk 0 gives frames [0 .. 4*(e0-1)]; each subsequent chunk j gives exact
+    # last `4*(e_j - s_j)` frames with a 2-frame smooth blend across the causal overlap boundary!
+    out = decoded[0]
     blend_f = 2
-    if need1 > 0 and len(o0) > blend_f and len(o1) >= need1 + blend_f:
-        bw = torch.linspace(0.0, 1.0, blend_f + 2)[1:-1].view(blend_f, 1, 1, 1)
-        o1_seam = o1[len(o1) - need1 - blend_f:len(o1) - need1]
-        blended = o0[-blend_f:] * (1.0 - bw) + o1_seam * bw
-        return torch.cat([o0[:-blend_f], blended, o1[-need1:]], dim=0)[:target_length]
-    return torch.cat([o0, o1[-need1:]], dim=0)[:target_length]
+    for idx in range(1, len(spans)):
+        s_i, e_i = spans[idx]
+        o_j = decoded[idx]
+        need_j = 4 * (e_i - s_i)
+        if need_j > 0 and len(out) > blend_f and len(o_j) >= need_j + blend_f:
+            bw = torch.linspace(0.0, 1.0, blend_f + 2)[1:-1].view(blend_f, 1, 1, 1)
+            seam_j = o_j[len(o_j) - need_j - blend_f:len(o_j) - need_j]
+            blended = out[-blend_f:] * (1.0 - bw) + seam_j * bw
+            out = torch.cat([out[:-blend_f], blended, o_j[-need_j:]], dim=0)
+        elif need_j > 0:
+            out = torch.cat([out, o_j[-need_j:]], dim=0)
+    return out[:target_length]
 
 
 def _write_mp4_s2v_once(arr: np.ndarray, out_path: Path, fps_int: int, codec: str, audio: dict | None):

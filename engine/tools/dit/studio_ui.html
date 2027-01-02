@@ -384,17 +384,17 @@ const ENGINE_CFG = {
   },
   s2v: {
     modes: [
-      { id: "quality_20", label: "2-GPU Official 20-Step (CFG 4.5 + Sage3 · Best Lip-Sync) ★", steps: 20, cfg: 4.5 },
-      { id: "fast_8", label: "2-GPU Fast 8-Step (Lightx2v Distill LoRA + Sage3 · ~4x Faster)", steps: 8, cfg: 1.0 },
-      { id: "quality_int8", label: "2-GPU Official 20-Step (CFG 4.5 + INT8 Dense Reference)", steps: 20, cfg: 4.5 },
-      { id: "fast_int8", label: "2-GPU Fast 8-Step (Lightx2v Distill LoRA + INT8 Dense)", steps: 8, cfg: 1.0 },
+      { id: "fast_4", label: "2-GPU Official 4-Step LoRA (uni_pc · shift=8 · ~56s/5s) ★", steps: 4, cfg: 1.0 },
+      { id: "quality_20", label: "2-GPU Official 20-Step Base (CFG 6.0 · uni_pc · Max Quality)", steps: 20, cfg: 6.0 },
+      { id: "fast_int8", label: "2-GPU Official 4-Step LoRA (INT8 Dense Reference)", steps: 4, cfg: 1.0 },
+      { id: "quality_int8", label: "2-GPU Official 20-Step Base (CFG 6.0 · INT8 Dense)", steps: 20, cfg: 6.0 },
     ],
     res: [
-      { label: "832×480 · 4.8s/win (77f, 16fps Recommended)", w: 832, h: 480, l: 77 },
-      { label: "768×432 · 4.8s/win (77f, Fast Preview)", w: 768, h: 432, l: 77 },
-      { label: "1024×576 · 4.8s/win (77f, 16fps HD)", w: 1024, h: 576, l: 77 },
+      { label: "832×480 · 5.0s/win (77f->80f, 16fps Recommended)", w: 832, h: 480, l: 77 },
+      { label: "768×432 · 5.0s/win (77f->80f, Fast Preview)", w: 768, h: 432, l: 77 },
+      { label: "1024×576 · 5.0s/win (77f->80f, 16fps HD)", w: 1024, h: 576, l: 77 },
     ],
-    steps: 20,
+    steps: 4,
     presets: [
       { name: "🎙️ Tokyo Vlog Talk", text: "A young Japanese woman in a grey sweatshirt smiling warmly and speaking naturally to the handheld camera while walking along a sunlit Tokyo downtown sidewalk, subtle natural head nods, expressive eyes, realistic lip movement synced to her voice, crisp daylight." },
       { name: "🎬 Studio Host", text: "A friendly presenter speaking clearly and expressively directly to the camera with natural facial expressions, subtle hand gestures, warm studio key lighting, crisp photorealistic detail." },
